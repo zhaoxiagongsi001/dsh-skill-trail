@@ -111,6 +111,7 @@ function loadModule(file) {
 const {
   isSkillTool, skillNameFromArgs, skillsInText, collectTurnSkills,
   viewOf, keyOf, parseKey, runningTurnOf, liveKeyOf, turnNumberOf,
+  turnCountsOf, sessionViewOf, sessionKeyOf, parseSessionKey,
 } = loadModule(path.join(ROOT, 'src', 'client', 'projection.ts'))
 
 /* ------------------------------ 代表快照 ------------------------------ */
@@ -257,6 +258,64 @@ check('座位参数：TurnLocation 取 .turn', turnNumberOf?.({ turn: 4 }), 4)
 check('座位参数：数字直给也认', turnNumberOf?.(6), 6)
 check('座位参数：垃圾值返回 null', turnNumberOf?.({ turn: 'x' }), null)
 
+/* ------------------------------ 会话累计 ------------------------------ */
+
+/** 造一个两回合的会话：第 1 轮 dsh-doc；第 2 轮 手势 + dsh-doc + ppt-master。 */
+function sessionSnapshot() {
+  const nodes = new Map([
+    ['t1', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
+    ['u2', { kind: 'user', data: { content: [{ type: 'text', text: '/answer-me-with-html 顺便' }] } }],
+    ['t2', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
+    ['t3', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"ppt-master"}' } } } }],
+  ])
+  const turnKeys = { 1: ['t1'], 2: ['u2', 't2', 't3'] }
+  return {
+    timeline: { turnOrder: [1, 2] },
+    locations: { getTurn: (turn) => turnKeys[turn] ?? [] },
+    nodes: { get: (key) => nodes.get(key) },
+    legacy: null,
+  }
+}
+
+const session = sessionSnapshot()
+const view = sessionViewOf(session, 's1')
+check('会话累计：不同技能数', view.skills.length, 3)
+check('会话累计：总调用次数', view.totalCalls, 4)
+check('会话累计：最近使用的排最前', view.skills.map(s => s.name), ['ppt-master', 'dsh-doc', 'answer-me-with-html'])
+check('会话累计：同名跨回合累加为 ×2', view.skills.map(s => s.count), [1, 2, 1])
+check('会话累计：手势来源被记住', view.skills.map(s => s.gesture), [false, false, true])
+check('会话累计：选择器编码串', sessionKeyOf(session, 's1'), 'ppt-master*1|dsh-doc*2|/answer-me-with-html*1')
+
+const parsed = parseSessionKey('ppt-master*1|dsh-doc*2|/answer-me-with-html*1')
+check('拆串：技能项', parsed.skills, [
+  { name: 'ppt-master', gesture: false, count: 1 },
+  { name: 'dsh-doc', gesture: false, count: 2 },
+  { name: 'answer-me-with-html', gesture: true, count: 1 },
+])
+check('拆串：总次数', parsed.totalCalls, 4)
+check('拆串：空串得到空汇总', parseSessionKey(''), { skills: [], totalCalls: 0 })
+
+check('会话累计：单回合同名两次算 ×2', [...turnCountsOf(session, 2)].map(([name, stat]) => [name, stat.count]), [
+  ['answer-me-with-html', 1],
+  ['dsh-doc', 1],
+  ['ppt-master', 1],
+])
+
+const twiceSameTurn = {
+  timeline: { turnOrder: [1] },
+  locations: { getTurn: () => ['a', 'b'] },
+  nodes: {
+    get: (key) => ({ kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
+  },
+  legacy: null,
+}
+const twice = sessionViewOf(twiceSameTurn, 's2')
+check('会话累计：一轮内调两次 → ×2', twice.skills, [{ name: 'dsh-doc', gesture: false, count: 2 }])
+check('会话累计：一轮内同名只出一行', twice.skills.length, 1)
+
+check('会话累计：空会话为空串', sessionKeyOf({ timeline: { turnOrder: [] } }, 's3'), '')
+check('会话累计：null 快照安全', sessionKeyOf(null, 's3'), '')
+
 /* ------------------------------ 产物契约 ------------------------------ */
 
 const clientBundle = readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
@@ -264,6 +323,8 @@ check('客户端产物走 loader 协议', clientBundle.includes('__ModuleLoader_
 check('客户端产物按包名注册', clientBundle.includes('"dsh-skill-trail"'), true)
 check('客户端产物挂了回答末尾座位', clientBundle.includes('conversation.chat.turnTail'), true)
 check('客户端产物挂了输入框右侧座位', clientBundle.includes('conversation.input.right'), true)
+check('客户端产物挂了会话头部座位', clientBundle.includes('conversation.session.header.actions'), true)
+check('客户端产物引用了 react-dom（门户用）', clientBundle.includes('react-dom'), true)
 check('客户端产物带作用域化样式', clientBundle.includes('trail_chip'), true)
 check('客户端产物不含宿主路由痕迹', clientBundle.includes('/api/'), false)
 

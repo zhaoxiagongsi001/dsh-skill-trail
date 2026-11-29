@@ -15,6 +15,7 @@
  * 连带整个 GUI 起不来；坏掉的入口必须退化成「少这两小块」，不能变成白屏。
  */
 import { LiveSkills } from './LiveSkills.tsx'
+import { SessionTrail } from './SessionTrail.tsx'
 import { TurnSkills } from './TurnSkills.tsx'
 
 /** 回答末尾那一排的座位名（与 README / 排查文档同口径）。 */
@@ -23,9 +24,13 @@ export const TURN_SLOT = 'conversation.chat.turnTail'
 /** 输入框右侧实时提示的座位名。 */
 export const LIVE_SLOT = 'conversation.input.right'
 
-/** 两个入口在各自座位里的 id。 */
+/** 会话头部那一颗「本会话技能」的座位名（标题旁、状态芯片之后）。 */
+export const SESSION_SLOT = 'conversation.session.header.actions'
+
+/** 三个入口在各自座位里的 id。 */
 export const TURN_ID = 'skill-trail-turn'
 export const LIVE_ID = 'skill-trail-live'
+export const SESSION_ID = 'skill-trail-session'
 
 /**
  * 本插件依赖的服务。
@@ -132,5 +137,13 @@ export function apply(ctx: ClientContextLike): void {
     { name: LIVE_SLOT, id: LIVE_ID, order: 120, label: () => '技能加载中' },
     LiveSkills as never,
     '输入框右侧实时提示',
+  )
+  // order 30：头部这一排 `创造模式` 是 -10、`1 个后台任务` 是 20，30 正好排在它们右边。
+  mount(
+    slots,
+    SESSION_SLOT,
+    { name: SESSION_SLOT, id: SESSION_ID, order: 30, label: () => '本会话技能' },
+    SessionTrail as never,
+    '会话头部技能入口',
   )
 }

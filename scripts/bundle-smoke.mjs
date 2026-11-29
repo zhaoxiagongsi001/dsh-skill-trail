@@ -39,6 +39,9 @@ const document = {
     return el
   },
   head: { appendChild: (el) => styles.push(el) },
+  body: {},
+  addEventListener: () => {},
+  removeEventListener: () => {},
 }
 
 const requests = []
@@ -47,15 +50,30 @@ const fetchStub = (url, init) => {
   return Promise.resolve({ ok: true, status: 204 })
 }
 
-/** React 的最小替身：够组件跑完 hooks 即可。 */
+/**
+ * React 的最小替身，**带状态**：这样能模拟「点开了面板」再看渲染结果。
+ * hook 按调用顺序编号；每个组件渲染前把 index 归零。
+ */
+const hooks = { values: [], refs: [], index: 0, effects: [] }
+function resetHooks() { hooks.index = 0 }
+
 const reactStub = {
   createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
   Fragment: 'fragment',
-  useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
-  useMemo: (factory) => factory(),
-  useEffect: () => {},
-  useRef: (initial) => ({ current: initial }),
-  useCallback: (fn) => fn,
+  useState: (initial) => {
+    const at = hooks.index++
+    if (!(at in hooks.values)) hooks.values[at] = typeof initial === 'function' ? initial() : initial
+    const set = (next) => { hooks.values[at] = typeof next === 'function' ? next(hooks.values[at]) : next }
+    return [hooks.values[at], set]
+  },
+  useMemo: (factory) => { hooks.index++; return factory() },
+  useEffect: (effect) => { hooks.index++; hooks.effects.push(effect) },
+  useRef: (initial) => {
+    const at = hooks.index++
+    if (!(at in hooks.refs)) hooks.refs[at] = { current: initial }
+    return hooks.refs[at]
+  },
+  useCallback: (fn) => { hooks.index++; return fn },
 }
 
 let captured = null
@@ -70,6 +88,7 @@ const windowStub = {
 const code = readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
 const platformRequire = (id) => {
   if (id === 'react') return reactStub
+  if (id === 'react-dom') return { createPortal: (node) => node }
   if (id === 'react/jsx-runtime') {
     return {
       jsx: (type, props) => ({ type, props: props ?? {}, children: [] }),
@@ -127,8 +146,12 @@ const fakeSlots = {
 
 exportsObj.apply({ slots: fakeSlots })
 
-check('apply 申请了两个座位', injections, ['conversation.chat.turnTail', 'conversation.input.right'])
-check('注册了两个组件', registrations.length, 2)
+check('apply 申请了三个座位', injections, [
+  'conversation.chat.turnTail',
+  'conversation.input.right',
+  'conversation.session.header.actions',
+])
+check('注册了三个组件', registrations.length, 3)
 
 // 守卫回归：只有 get() 的上下文也必须能挂上。
 const viaGet = []
@@ -136,7 +159,7 @@ exportsObj.apply(ctxWithGetOnly({
   register: (options, component) => { viaGet.push(options.id); return () => {} },
   inject: (_key, callback) => { callback(); return () => {} },
 }))
-check('上下文只有 get() 时也能注册（回归守卫）', viaGet, ['skill-trail-turn', 'skill-trail-live'])
+check('上下文只有 get() 时也能注册（回归守卫）', viaGet, ['skill-trail-turn', 'skill-trail-live', 'skill-trail-session'])
 
 // 守卫回归：ctx.slots 抛异常时，走 get() 兜底，不能整个 apply 挂掉。
 const viaThrowing = []
@@ -144,10 +167,10 @@ exportsObj.apply(ctxWithThrowingSlots({
   register: (options, component) => { viaThrowing.push(options.id); return () => {} },
   inject: (_key, callback) => { callback(); return () => {} },
 }))
-check('ctx.slots 抛异常时仍能注册（回归守卫）', viaThrowing, ['skill-trail-turn', 'skill-trail-live'])
+check('ctx.slots 抛异常时仍能注册（回归守卫）', viaThrowing, ['skill-trail-turn', 'skill-trail-live', 'skill-trail-session'])
 check('回答末尾座位 id', registrations[0]?.options?.id, 'skill-trail-turn')
 check('输入框右侧座位 id', registrations[1]?.options?.id, 'skill-trail-live')
-check('两个入口都带 label', registrations.map(r => typeof r.options.label), ['function', 'function'])
+check('三个入口都带 label', registrations.map(r => typeof r.options.label), ['function', 'function', 'function'])
 
 /* ------------------------------ 渲染组件 ------------------------------ */
 
@@ -172,6 +195,7 @@ const useChatStub = (selector) => selector(snapshot)
 function render(node) {
   if (node === null || node === undefined || typeof node !== 'object') return node
   if (typeof node.type === 'function') {
+    resetHooks()
     return render(node.type({ ...node.props, children: node.props?.children }))
   }
   return node
@@ -204,6 +228,58 @@ const liveSnapshot = {
 }
 const liveTree2 = render(registrations[1].component({ useChat: (selector) => selector(liveSnapshot) }))
 check('实时提示：在跑的回合有技能 → 渲染', typeof liveTree2 === 'object' && liveTree2 !== null, true)
+
+/* ------------------------------ 会话头部入口 ------------------------------ */
+
+/** 取子节点，兼容 jsx 单子节点与 jsxs 数组两种形态。 */
+function kids(node) {
+  const child = node?.props?.children
+  if (child === undefined || child === null) return []
+  return Array.isArray(child) ? child : [child]
+}
+
+const sessionNodes = new Map([
+  ['t1', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
+  ['u2', { kind: 'user', data: { content: [{ type: 'text', text: '/answer-me-with-html 顺便' }] } }],
+  ['t2', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
+  ['t3', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"ppt-master"}' } } } }],
+])
+const turnKeys = { 1: ['t1'], 2: ['u2', 't2', 't3'] }
+const sessionSnapshot = {
+  timeline: { turnOrder: [1, 2] },
+  locations: { getTurn: (turn) => turnKeys[turn] ?? [] },
+  nodes: { get: (key) => sessionNodes.get(key) },
+  legacy: null,
+}
+const headerUseChat = (selector) => selector(sessionSnapshot)
+
+const emptyHeader = render(registrations[2].component({
+  useChat: (selector) => selector({
+    timeline: { turnOrder: [] }, locations: { getTurn: () => [] }, nodes: { get: () => undefined }, legacy: null,
+  }),
+  sessionId: 'empty',
+}))
+check('头部入口：本会话没有技能时不渲染', emptyHeader, null)
+
+const headerTree = render(registrations[2].component({ useChat: headerUseChat, sessionId: 's1' }))
+const headerParts = kids(headerTree)
+const trigger = headerParts[0]
+check('头部入口：折叠态是一个按钮', trigger?.type, 'button')
+check('头部入口：折叠态 = 技能 + 最近名字 + +N + 箭头', kids(trigger).map(c => c?.props?.children), ['技能', 'ppt-master', '+2', '▾'])
+check('头部入口：title 是完整清单', trigger?.props?.title, 'ppt-master\ndsh-doc ×2\n/answer-me-with-html')
+check('头部入口：默认不弹面板', headerParts[1] ?? null, null)
+
+// 模拟「点开」：灌入 open=true 与锚点后重渲染
+hooks.values[1] = true
+hooks.values[2] = { top: 10, left: 10, width: 260 }
+const opened = render(registrations[2].component({ useChat: headerUseChat, sessionId: 's1' }))
+const openedParts = kids(opened)
+const panel = openedParts[1]
+check('头部入口：点开后挂上面板', panel?.props?.role, 'dialog')
+check('面板：表头统计正确', kids(panel)[0]?.props?.children, '本会话 · 3 个技能 · 共 4 次')
+const rows = kids(kids(panel)[1])
+check('面板：最近使用的在最上', rows.map(r => kids(r)[0]?.props?.children), ['ppt-master', 'dsh-doc', '/answer-me-with-html'])
+check('面板：次数只在 >1 时出现', rows.map(r => kids(r)[1]?.props?.children ?? null), [null, '×2', null])
 
 check('样式已注入 <head>', styles.length > 0, true)
 

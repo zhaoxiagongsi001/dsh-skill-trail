@@ -159,32 +159,45 @@ const HUMAN_KINDS = new Set(['user', 'steering', 'turn-trigger', 'context'])
 /* ------------------------------ 主投影 ------------------------------ */
 
 /**
- * 收集某一轮实际加载的技能，按出现顺序、同名只留一条。
+ * 一轮的技能账本：技能名 → 出现次数与来源，键按首次出现顺序排列。
  *
- * 同名既被手打又被模型调用时保留手势那一条（手势先出现，语义更明确）。
+ * 与「只留一条」的展示口径分开：回答末尾那一排要的是去重后的名字，会话头部
+ * 要的是**次数**（同名调两次就是 ×2），所以这里保存计数，展示层各取所需。
+ */
+export interface TurnBucket {
+  /** 技能名 → 次数与是否含手势来源。 */
+  readonly counts: Map<string, { count: number; gesture: boolean }>
+  /** 首次出现顺序的编码条目（手势带 `/` 前缀），同名只留一条。 */
+  readonly keys: readonly string[]
+}
+
+/** 空账本：同一实例，省掉每次新建。 */
+const EMPTY_BUCKET: TurnBucket = { counts: new Map(), keys: EMPTY }
+
+/**
+ * 收集某一轮加载的技能与次数。
+ *
+ * 同名既被手打又被模型调用时，`gesture` 置真（手势语义更明确），次数照常累加。
  * @param snapshot - Chat 快照（形状宽松，缺字段一律当空）。
  * @param turn - 回合号。
- * @returns 编码后的条目，手势带 `/` 前缀。
+ * @returns 该轮账本。
  */
-export function collectTurnSkills(snapshot: unknown, turn: number): readonly string[] {
-  if (!Number.isFinite(turn) || turn < 0) return EMPTY
+function computeTurnBucket(snapshot: unknown, turn: number): TurnBucket {
+  if (!Number.isFinite(turn) || turn < 0) return EMPTY_BUCKET
   const root = asRecord(snapshot)
-  if (root === null) return EMPTY
+  if (root === null) return EMPTY_BUCKET
 
-  /** 技能名 → 在结果里的下标，用于同名去重。 */
-  const index = new Map<string, number>()
-  const out: string[] = []
+  const counts = new Map<string, { count: number; gesture: boolean }>()
 
   const push = (name: string, gesture: boolean): void => {
     if (typeof name !== 'string' || name === '') return
-    const at = index.get(name)
-    if (at === undefined) {
-      index.set(name, out.length)
-      out.push(gesture ? `/${name}` : name)
+    const hit = counts.get(name)
+    if (hit === undefined) {
+      counts.set(name, { count: 1, gesture })
       return
     }
-    // 已有同名但要升级成手势：手势比工具调用更早发生，语义更准。
-    if (gesture && !out[at].startsWith('/')) out[at] = `/${name}`
+    hit.count += 1
+    if (gesture) hit.gesture = true
   }
 
   const locations = asRecord(root.locations)
@@ -225,26 +238,26 @@ export function collectTurnSkills(snapshot: unknown, turn: number): readonly str
     collectFromBlocks(partial.blocks, (name) => push(name, false))
   }
 
-  return out.length === 0 ? EMPTY : out
+  if (counts.size === 0) return EMPTY_BUCKET
+  const encoded: string[] = []
+  for (const [name, stat] of counts) encoded.push(stat.gesture ? `/${name}` : name)
+  return { counts, keys: encoded }
 }
 
 /* ------------------------------ 缓存与选择器 ------------------------------ */
 
-/** 快照 → (回合号 → 结果)。快照是每次发布新建的不可变对象，WeakMap 不拦 GC。 */
-const CACHE = new WeakMap<object, Map<number, readonly string[]>>()
+/** 快照 → (回合号 → 账本)。快照是每次发布新建的不可变对象，WeakMap 不拦 GC。 */
+const CACHE = new WeakMap<object, Map<number, TurnBucket>>()
 
 /**
- * 带缓存的投影入口。
- *
- * 一条回答末尾、输入框右侧可能同时有若干个组件问同一个 `(snapshot, turn)`；
- * 缓存让整轮遍历只做一次，其余都是取数组。
+ * 带缓存的账本入口（同一快照同一回合只遍历一次）。
  * @param snapshot - Chat 快照。
  * @param turn - 回合号。
- * @returns 编码后的条目（同一快照同一回合返回同一实例）。
+ * @returns 该轮账本。
  */
-export function viewOf(snapshot: unknown, turn: number): readonly string[] {
+function bucketOf(snapshot: unknown, turn: number): TurnBucket {
   const root = asRecord(snapshot)
-  if (root === null || !Number.isFinite(turn) || turn < 0) return EMPTY
+  if (root === null || !Number.isFinite(turn) || turn < 0) return EMPTY_BUCKET
   let perTurn = CACHE.get(root)
   if (perTurn === undefined) {
     perTurn = new Map()
@@ -252,9 +265,39 @@ export function viewOf(snapshot: unknown, turn: number): readonly string[] {
   }
   const cached = perTurn.get(turn)
   if (cached !== undefined) return cached
-  const value = collectTurnSkills(root, turn)
+  const value = computeTurnBucket(root, turn)
   perTurn.set(turn, value)
   return value
+}
+
+/**
+ * 某一轮实际加载的技能，按首次出现顺序、同名只留一条（回答末尾那一排用）。
+ * @param snapshot - Chat 快照。
+ * @param turn - 回合号。
+ * @returns 编码后的条目（同一快照同一回合返回同一实例）。
+ */
+export function viewOf(snapshot: unknown, turn: number): readonly string[] {
+  return bucketOf(snapshot, turn).keys
+}
+
+/**
+ * 兼容入口：与 `viewOf` 同义，保留给离线断言使用。
+ * @param snapshot - Chat 快照。
+ * @param turn - 回合号。
+ * @returns 编码后的条目。
+ */
+export function collectTurnSkills(snapshot: unknown, turn: number): readonly string[] {
+  return viewOf(snapshot, turn)
+}
+
+/**
+ * 某一轮每个技能被调了几次（会话头部累计用）。
+ * @param snapshot - Chat 快照。
+ * @param turn - 回合号。
+ * @returns 名字 → 次数与来源。
+ */
+export function turnCountsOf(snapshot: unknown, turn: number): TurnBucket['counts'] {
+  return bucketOf(snapshot, turn).counts
 }
 
 /**
@@ -319,6 +362,160 @@ export function runningTurnOf(snapshot: unknown): number | null {
   const running = legacy?.runningCalls
   if (partial !== null || (Array.isArray(running) && running.length > 0)) return turn
   return null
+}
+
+/**
+ * 会话维度的一个技能：本会话共调了几次、是否含手打来源。
+ */
+export interface SkillStat {
+  readonly name: string
+  readonly gesture: boolean
+  readonly count: number
+}
+
+/** 会话维度的汇总。 */
+export interface SessionView {
+  /** 按最后使用时间倒序：最近用的在最前。 */
+  readonly skills: readonly SkillStat[]
+  /** 所有技能加起来一共调了多少次。 */
+  readonly totalCalls: number
+}
+
+/** 空汇总。 */
+const EMPTY_VIEW: SessionView = { skills: EMPTY as never, totalCalls: 0 }
+
+/**
+ * 每个 (会话, 回合) 的账本缓存，带「回合内容指纹」。
+ *
+ * 流式时快照每秒变十几次，但只有最后一个回合在长内容；指纹没变就直接复用账本，
+ * 于是长会话每次发布总成本是 O(回合数) 次取数组，而不是 O(节点数) 次遍历。
+ */
+const SESSION_TURNS = new Map<string, Map<number, { stamp: string; bucket: TurnBucket }>>()
+
+/** 缓存上限：超了就丢掉不在本次回合表里的键。 */
+const SESSION_TURN_LIMIT = 400
+
+/**
+ * 一个回合的内容指纹：节点个数 + 最后一个节点 key + 它的 anchorSeq。
+ * 三者任一变化（新增节点、流式推进）就算变。
+ * @param snapshot - Chat 快照根对象。
+ * @param turn - 回合号。
+ * @returns 指纹串。
+ */
+function turnStamp(snapshot: Record<string, unknown>, turn: number): string {
+  const locations = asRecord(snapshot.locations)
+  const keys = typeof locations?.getTurn === 'function'
+    ? locations.getTurn(turn) as unknown
+    : EMPTY
+  if (!Array.isArray(keys) || keys.length === 0) return '0'
+  const last = keys[keys.length - 1]
+  const nodes = asRecord(snapshot.nodes)
+  const node = typeof nodes?.get === 'function'
+    ? asRecord((nodes.get as (k: unknown) => unknown)(last))
+    : null
+  const seq = node?.anchorSeq ?? node?.data ?? ''
+  return `${keys.length}:${String(last)}:${String(seq)}`
+}
+
+/**
+ * 本会话（所有回合）的技能汇总，按最后使用倒序。
+ * @param snapshot - Chat 快照。
+ * @param sessionId - 会话 id（缓存分桶用；为空时按单一桶处理）。
+ * @returns 汇总；没有技能时返回空汇总。
+ */
+export function sessionViewOf(snapshot: unknown, sessionId: string): SessionView {
+  const root = asRecord(snapshot)
+  if (root === null) return EMPTY_VIEW
+  const timeline = asRecord(root.timeline)
+  const order = timeline?.turnOrder
+  if (!Array.isArray(order) || order.length === 0) return EMPTY_VIEW
+
+  const bucketKey = sessionId === '' ? '_' : sessionId
+  let perTurn = SESSION_TURNS.get(bucketKey)
+  if (perTurn === undefined) {
+    perTurn = new Map()
+    SESSION_TURNS.set(bucketKey, perTurn)
+  }
+
+  /** 名字 → 累计次数、来源、最后一次出现的序号。 */
+  const acc = new Map<string, { gesture: boolean; count: number; last: number }>()
+  let ordinal = 0
+  let totalCalls = 0
+
+  for (const turn of order) {
+    if (typeof turn !== 'number') continue
+    const stamp = turnStamp(root, turn)
+    const cached = perTurn.get(turn)
+    const bucket = cached !== undefined && cached.stamp === stamp
+      ? cached.bucket
+      : computeTurnBucket(root, turn)
+    if (cached === undefined || cached.stamp !== stamp) perTurn.set(turn, { stamp, bucket })
+
+    for (const [name, stat] of bucket.counts) {
+      ordinal += 1
+      totalCalls += stat.count
+      const hit = acc.get(name)
+      if (hit === undefined) {
+        acc.set(name, { gesture: stat.gesture, count: stat.count, last: ordinal })
+        continue
+      }
+      hit.count += stat.count
+      if (stat.gesture) hit.gesture = true
+      hit.last = ordinal
+    }
+  }
+
+  if (perTurn.size > SESSION_TURN_LIMIT) {
+    const live = new Set(order.filter((turn): turn is number => typeof turn === 'number'))
+    for (const turn of [...perTurn.keys()]) if (!live.has(turn)) perTurn.delete(turn)
+  }
+
+  if (acc.size === 0) return EMPTY_VIEW
+  const skills: SkillStat[] = [...acc]
+    .sort((left, right) => right[1].last - left[1].last)
+    .map(([name, stat]) => ({ name, gesture: stat.gesture, count: stat.count }))
+  return { skills, totalCalls }
+}
+
+/**
+ * 选择器返回值：把会话汇总压成一个字符串。
+ *
+ * 编码：`[/]名字*次数`，多项用 `|` 连接；空会话为空串。返回原始值，React 用
+ * `Object.is` 判定，值没变就不重渲染。
+ * @param snapshot - Chat 快照。
+ * @param sessionId - 会话 id。
+ * @returns 编码串。
+ */
+export function sessionKeyOf(snapshot: unknown, sessionId: string): string {
+  const view = sessionViewOf(snapshot, sessionId)
+  if (view.skills.length === 0) return ''
+  return view.skills
+    .map((skill) => `${skill.gesture ? '/' : ''}${skill.name}*${skill.count}`)
+    .join('|')
+}
+
+/**
+ * 把选择器返回值拆回渲染项。
+ * @param key - `sessionKeyOf` 的输出。
+ * @returns 汇总；空串返回空汇总。
+ */
+export function parseSessionKey(key: unknown): SessionView {
+  if (typeof key !== 'string' || key === '') return EMPTY_VIEW
+  const skills: SkillStat[] = []
+  let totalCalls = 0
+  for (const part of key.split('|')) {
+    if (part === '') continue
+    const star = part.lastIndexOf('*')
+    const raw = star === -1 ? part : part.slice(0, star)
+    const parsed = star === -1 ? 1 : Number.parseInt(part.slice(star + 1), 10)
+    const count = Number.isFinite(parsed) && parsed > 0 ? parsed : 1
+    const gesture = raw.startsWith('/')
+    const name = gesture ? raw.slice(1) : raw
+    if (name === '') continue
+    skills.push({ name, gesture, count })
+    totalCalls += count
+  }
+  return { skills, totalCalls }
 }
 
 /**

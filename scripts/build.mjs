@@ -92,6 +92,7 @@ if (typeof PACKAGE_NAME !== 'string' || PACKAGE_NAME === '') {
  */
 const CLIENT_EXTERNALS = new Set([
   'react',
+  'react-dom',
 ])
 
 /** Bare specifiers the host process resolves at runtime. */
