@@ -195,12 +195,95 @@ const toolOnly = {
 check('执行中的调用（phase=start）能取到名字', keyOf(toolOnly, 1), 'ppt-master')
 
 const windowedOut = {
-  locations: { getTurn: () => ['t1'] },
+  locations: { getTurn: () => ['w9'] },
   nodes: { get: () => ({ kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: null } } }) },
   legacy: null,
-  timeline: { turnOrder: [1] },
+  timeline: { turnOrder: [9] },
 }
-check('调用头滑出窗口时宁可不显示，也不显示假名字', keyOf(windowedOut, 1), '')
+check('没见过的回合里调用头缺失 → 不显示假名字', keyOf(windowedOut, 9), '')
+
+/* ------------------------------ 记忆（压缩后统计不变少） ------------------------------ */
+
+const rememberedFirst = {
+  locations: { getTurn: () => ['u5', 't5'] },
+  nodes: {
+    get: (key) => (key === 'u5'
+      ? { kind: 'user', data: { content: [{ type: 'text', text: 'hi' }] } }
+      : { kind: 'tool-call', anchorSeq: 5, data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
+  },
+  legacy: null,
+  timeline: { turnOrder: [5] },
+}
+check('记忆：这一轮先算出技能', keyOf(rememberedFirst, 5), 'dsh-doc')
+
+const rememberedLater = {
+  locations: { getTurn: () => ['u5', 't5'] },
+  nodes: {
+    get: (key) => (key === 'u5'
+      ? { kind: 'user', data: { content: [{ type: 'text', text: 'hi' }] } }
+      : { kind: 'tool-call', anchorSeq: 5, data: { root: { kind: 'tool-result', name: 'skill', call: null } } }),
+  },
+  legacy: null,
+  timeline: { turnOrder: [5] },
+}
+check('记忆：调用头被裁后仍显示历史（统计不变少）', keyOf(rememberedLater, 5), 'dsh-doc')
+
+/* ------------------------------ 去重：同一调用两份数据（×2 修复） ------------------------------ */
+
+const doubledCall = {
+  locations: { getTurn: () => ['a21', 't21'] },
+  nodes: {
+    get: (key) => (key === 'a21'
+      ? { kind: 'assistant-step', data: { blocks: [{ kind: 'tool-call', callId: 'c21', name: 'skill', argsRaw: '{"name":"dsh-doc"}' }] } }
+      : { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', callId: 'c21', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
+  },
+  legacy: null,
+  timeline: { turnOrder: [21] },
+}
+check('同一调用两处出现：只留一条', keyOf(doubledCall, 21), 'dsh-doc')
+check('同一调用两处出现：次数是 1 不是 2', sessionViewOf(doubledCall, 's-dup').totalCalls, 1)
+
+const gesturePlusCall = {
+  locations: { getTurn: () => ['u22', 't22'] },
+  nodes: {
+    get: (key) => (key === 'u22'
+      ? { kind: 'user', data: { content: [{ type: 'text', text: '/dsh-doc 帮我' }] } }
+      : { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', callId: 'c22', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
+  },
+  legacy: null,
+  timeline: { turnOrder: [22] },
+}
+check('手打 + 模型调用同名：只算一次', sessionViewOf(gesturePlusCall, 's-gesture').totalCalls, 1)
+check('手打 + 模型调用同名：保留「你指定的」标记', sessionViewOf(gesturePlusCall, 's-gesture').skills[0].gesture, true)
+
+/* ------------------------------ 指纹：参数到达立即刷新（A） ------------------------------ */
+
+const paramPending = {
+  timeline: { turnOrder: [7], turns: new Map() },
+  locations: { getTurn: () => ['u7', 't7'] },
+  nodes: {
+    get: (key) => (key === 'u7'
+      ? { kind: 'user', anchorSeq: 1, data: { content: [{ type: 'text', text: '帮我查' }] } }
+      : { kind: 'tool-call', anchorSeq: 7, data: { root: { phase: 'preparing', name: 'skill' } } }),
+  },
+  legacy: { turnTimings: new Map([[7, { startTime: 1 }]]) },
+}
+const paramArrived = {
+  ...paramPending,
+  nodes: {
+    get: (key) => (key === 'u7'
+      ? { kind: 'user', anchorSeq: 1, data: { content: [{ type: 'text', text: '帮我查' }] } }
+      : { kind: 'tool-call', anchorSeq: 7, data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"humanizer-zh"}' } } }),
+  },
+}
+check('参数未到：会话统计为空', sessionKeyOf(paramPending, 's-param'), '')
+check('参数到达：节点数没变，会话统计立即刷新', sessionKeyOf(paramArrived, 's-param'), 'humanizer-zh*1')
+
+/* ------------------------------ 手势：中文紧邻（D） ------------------------------ */
+
+check('手势：后面紧跟中文也认', skillsInText('/ppt-master做PPT'), ['ppt-master'])
+check('手势：斜杠路径仍不误认', skillsInText('/usr/local/bin'), [])
+check('手势：中文标点收尾也认', skillsInText('/ppt-master，然后'), ['ppt-master'])
 
 const partialSnapshot = {
   locations: { getTurn: () => [] },
@@ -315,6 +398,13 @@ check('会话累计：一轮内同名只出一行', twice.skills.length, 1)
 
 check('会话累计：空会话为空串', sessionKeyOf({ timeline: { turnOrder: [] } }, 's3'), '')
 check('会话累计：null 快照安全', sessionKeyOf(null, 's3'), '')
+
+/* ------------------------------ 节流（C） ------------------------------ */
+
+const throttleFirst = sessionViewOf(paramArrived, 's-throttle')
+const throttleSecond = sessionViewOf(paramArrived, 's-throttle')
+check('节流：窗口内复用同一结果实例（不重渲染）', throttleFirst === throttleSecond, true)
+check('节流：窗口内结果内容正确', throttleFirst.totalCalls, 1)
 
 /* ------------------------------ 产物契约 ------------------------------ */
 
