@@ -1,0 +1,94 @@
+/* dsh-skill-trail 的全部样式。
+ *
+ * 只用 DSH 的主题变量（`--dsw-alias-*`），每个都带兜底色，所以浅色/深色主题
+ * 都跟着走，换主题不用改这里。类名在构建时按文件名加前缀，不会和别的插件撞。
+ */
+
+/* ---------- 回答末尾那一排 ---------- */
+
+.trail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 极淡的引导字：让「一排胶囊」一眼读成技能，而不是某种状态徽章 */
+.lead {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary, rgba(255, 255, 255, 0.45));
+  user-select: none;
+}
+
+.chip {
+  display: inline-block;
+  max-width: 260px;
+  padding: 0 7px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, rgba(255, 255, 255, 0.72));
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
+}
+
+/* 手势来源：沿用 DSH 自己的 `/名字` 记号，边框略实一点以便和模型调用的分开 */
+.chipGesture {
+  border-color: var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.28));
+  color: var(--dsw-alias-label-primary, #f2f3f5);
+}
+
+/* ---------- 输入框右侧的实时提示 ---------- */
+
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 200px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14));
+  border-radius: 999px;
+  color: var(--dsw-alias-label-secondary, rgba(255, 255, 255, 0.72));
+  font-size: 11px;
+  line-height: 16px;
+  cursor: default;
+}
+
+.liveText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: skillTrailBlink 1.4s ease-in-out infinite;
+}
+
+@keyframes skillTrailBlink {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* 系统开了「减少动效」就不闪，改成常亮 —— 纯 CSS，不占 JS 时间片 */
+@media (prefers-reduced-motion: reduce) {
+  .dot {
+    animation: none;
+    opacity: 0.8;
+  }
+}

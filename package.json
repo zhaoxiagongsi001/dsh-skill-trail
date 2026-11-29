@@ -1,0 +1,70 @@
+{
+  "name": "dsh-skill-trail",
+  "version": "0.1.0",
+  "description": "把「这一轮用了哪些技能」显示在对话里：每条回答末尾一行技能胶囊，跑的时候在输入框右侧给一个极小实时提示。只读会话快照，零网络请求、零宿主服务、零定时器。",
+  "type": "module",
+  "main": "lib/index.js",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "react": "^18.3.1"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  },
+  "scripts": {
+    "typecheck": "node scripts/typecheck.mjs",
+    "build": "node scripts/build.mjs",
+    "bundle-smoke": "node scripts/bundle-smoke.mjs",
+    "model-check": "node scripts/model-check.mjs",
+    "check": "node scripts/typecheck.mjs && node scripts/build.mjs && node scripts/bundle-smoke.mjs && node scripts/model-check.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "skills",
+    "observability"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhaoxiagongsi001/dsh-skill-trail.git"
+  },
+  "homepage": "https://github.com/zhaoxiagongsi001/dsh-skill-trail#readme",
+  "bugs": {
+    "url": "https://github.com/zhaoxiagongsi001/dsh-skill-trail/issues"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,8 @@
+# dsh-skill-trail bundle patch —— 把本插件作为一行插进 profile 的 roster。
+#
+# 行 id（`skill-trail`）只用于 Loader 认人；两个界面位置都由客户端代码自己
+# 注册（`conversation.chat.turnTail` / `conversation.input.right`），
+# 与 `src/client/index.tsx` 的常量同口径，便于排查时对得上。
+- insert:
+    - id: skill-trail
+      name: dsh-skill-trail

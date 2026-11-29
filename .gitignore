@@ -1,0 +1,14 @@
+# 依赖与构建产物
+node_modules/
+
+# 过程记录：只给本机看，不发布
+docs/
+.tmp/
+
+# profile 备份里有老板的 profile 文件，不入库
+backups/
+
+# 编辑器/系统杂物
+.DS_Store
+Thumbs.db
+*.log

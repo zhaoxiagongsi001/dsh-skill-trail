@@ -1,0 +1,214 @@
+/**
+ * 产物冒烟：把 `lib/client.js` 真的执行一遍。
+ *
+ * 为什么需要：`build.mjs` 只转译（不跑），`node --check` 只查语法。而客户端产物的
+ * 失败形态是「浏览器里静默什么都不发生」——没有报错弹窗、宿主也没有日志。
+ * 这里用假的 `window.__ModuleLoader__` / `document` / `fetch` / `react` 把 bundle
+ * 完整materialize 一次，再调 `apply`，验证：注册了哪两个座位、组件拿到数据后
+ * 到底渲染出什么。任何运行时异常都会在这里炸出来。
+ */
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+let passed = 0
+const failures = []
+function check(label, actual, expected) {
+  const a = JSON.stringify(actual)
+  const e = JSON.stringify(expected)
+  if (a === e) { passed += 1; console.log(`✓ ${label}`); return }
+  failures.push(`${label}\n  期望: ${e}\n  实际: ${a}`)
+  console.log(`✗ ${label}`)
+}
+
+/* ------------------------------ 假浏览器环境 ------------------------------ */
+
+const styles = []
+const created = []
+const document = {
+  querySelector: (selector) => (styles.some(s => selector.includes(s.id)) ? {} : null),
+  createElement: (tag) => {
+    const el = {
+      tagName: tag, id: '', textContent: '', attributes: {},
+      setAttribute(name, value) { this.attributes[name] = value },
+    }
+    created.push(el)
+    return el
+  },
+  head: { appendChild: (el) => styles.push(el) },
+}
+
+const requests = []
+const fetchStub = (url, init) => {
+  requests.push({ url, body: init?.body })
+  return Promise.resolve({ ok: true, status: 204 })
+}
+
+/** React 的最小替身：够组件跑完 hooks 即可。 */
+const reactStub = {
+  createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+  Fragment: 'fragment',
+  useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+  useMemo: (factory) => factory(),
+  useEffect: () => {},
+  useRef: (initial) => ({ current: initial }),
+  useCallback: (fn) => fn,
+}
+
+let captured = null
+const windowStub = {
+  __ModuleLoader__: {
+    load: (registration) => { captured = registration },
+  },
+}
+
+/* ------------------------------ 执行 bundle ------------------------------ */
+
+const code = readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
+const platformRequire = (id) => {
+  if (id === 'react') return reactStub
+  if (id === 'react/jsx-runtime') {
+    return {
+      jsx: (type, props) => ({ type, props: props ?? {}, children: [] }),
+      jsxs: (type, props) => ({ type, props: props ?? {}, children: [] }),
+      Fragment: 'fragment',
+    }
+  }
+  throw new Error(`platform require("${id}") 未提供`)
+}
+
+const runInFakeBrowser = new Function('window', 'document', 'fetch', 'location', code)
+runInFakeBrowser(windowStub, document, fetchStub, { hostname: '127.0.0.1' })
+
+check('bundle 调用了 __ModuleLoader__.load', captured !== null, true)
+check('注册 id 是包名', captured?.id, 'dsh-skill-trail')
+check('factory 是函数', typeof captured?.factory, 'function')
+
+const exportsObj = captured.factory(platformRequire)
+check('factory 导出 apply', typeof exportsObj?.apply, 'function')
+check('客户端导出声明了 inject [slots]', exportsObj?.inject, ['slots'])
+
+/* ------------------------------ 调 apply ------------------------------ */
+
+/**
+ * 造一个「只有 get、没有 slots 属性」的宿主上下文。
+ * 这正是本次真机故障的形态：cordis 的服务访问守卫让 `ctx.slots` 直接抛异常，
+ * 写成 `ctx.slots ?? ctx.get('slots')` 时兜底永远轮不到。
+ */
+function ctxWithGetOnly(face) {
+  return { get: (name) => (name === 'slots' ? face : undefined) }
+}
+
+/** `slots` 属性一读就抛的上下文：模拟未声明 inject 时的守卫行为。 */
+function ctxWithThrowingSlots(face) {
+  const ctx = { get: (name) => (name === 'slots' ? face : undefined) }
+  Object.defineProperty(ctx, 'slots', {
+    get() { throw new Error('cannot get property "slots" without inject') },
+  })
+  return ctx
+}
+
+const registrations = []
+const injections = []
+const fakeSlots = {
+  register: (options, component) => {
+    registrations.push({ options, component })
+    return () => {}
+  },
+  inject: (key, callback) => {
+    injections.push(key)
+    callback()
+    return () => {}
+  },
+}
+
+exportsObj.apply({ slots: fakeSlots })
+
+check('apply 申请了两个座位', injections, ['conversation.chat.turnTail', 'conversation.input.right'])
+check('注册了两个组件', registrations.length, 2)
+
+// 守卫回归：只有 get() 的上下文也必须能挂上。
+const viaGet = []
+exportsObj.apply(ctxWithGetOnly({
+  register: (options, component) => { viaGet.push(options.id); return () => {} },
+  inject: (_key, callback) => { callback(); return () => {} },
+}))
+check('上下文只有 get() 时也能注册（回归守卫）', viaGet, ['skill-trail-turn', 'skill-trail-live'])
+
+// 守卫回归：ctx.slots 抛异常时，走 get() 兜底，不能整个 apply 挂掉。
+const viaThrowing = []
+exportsObj.apply(ctxWithThrowingSlots({
+  register: (options, component) => { viaThrowing.push(options.id); return () => {} },
+  inject: (_key, callback) => { callback(); return () => {} },
+}))
+check('ctx.slots 抛异常时仍能注册（回归守卫）', viaThrowing, ['skill-trail-turn', 'skill-trail-live'])
+check('回答末尾座位 id', registrations[0]?.options?.id, 'skill-trail-turn')
+check('输入框右侧座位 id', registrations[1]?.options?.id, 'skill-trail-live')
+check('两个入口都带 label', registrations.map(r => typeof r.options.label), ['function', 'function'])
+
+/* ------------------------------ 渲染组件 ------------------------------ */
+
+/** 造一个「第 3 轮用过 dsh-doc 与手打 /ppt-master」的快照。 */
+const nodes = new Map([
+  ['u3', { kind: 'user', data: { content: [{ type: 'text', text: '/ppt-master 开始' }] } }],
+  ['t3', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
+])
+const snapshot = {
+  locations: { getTurn: (turn) => (turn === 3 ? ['u3', 't3'] : []) },
+  nodes: { get: (key) => nodes.get(key) },
+  legacy: { partial: null, runningCalls: [], turnTimings: new Map([[4, { startTime: 1 }]]) },
+  timeline: { turnOrder: [3, 4] },
+}
+const useChatStub = (selector) => selector(snapshot)
+
+/**
+ * 假渲染：把函数组件真的调用下去，直到拿到宿主元素（或 null）。
+ * @param node - 元素或 null。
+ * @returns 渲染结果。
+ */
+function render(node) {
+  if (node === null || node === undefined || typeof node !== 'object') return node
+  if (typeof node.type === 'function') {
+    return render(node.type({ ...node.props, children: node.props?.children }))
+  }
+  return node
+}
+
+const turnTree = render(registrations[0].component({ turn: { turn: 3 }, useChat: useChatStub }))
+check('回答末尾：渲染出容器', typeof turnTree === 'object' && turnTree !== null, true)
+const chipChildren = (turnTree?.props?.children ?? []).flat()
+const chipTexts = chipChildren.slice(1).map(child => child?.props?.children)
+check('回答末尾：手势带 /、工具调用不带', chipTexts, ['/ppt-master', 'dsh-doc'])
+check('回答末尾：带座位标记', turnTree?.props?.['data-skill-trail'], 3)
+
+const noneTree = render(registrations[0].component({ turn: { turn: 9 }, useChat: useChatStub }))
+check('空回合不渲染', noneTree, null)
+
+const noHookTree = render(registrations[0].component({ turn: { turn: 3 } }))
+check('没有 useChat 时安全返回 null', noHookTree, null)
+
+const liveTree = render(registrations[1].component({ useChat: useChatStub }))
+check('实时提示：第 4 轮在跑但没技能 → 不渲染', liveTree, null)
+
+const liveSnapshot = {
+  ...snapshot,
+  locations: { getTurn: (turn) => (turn === 4 ? ['u4', 't4'] : ['u3', 't3']) },
+  nodes: {
+    get: (key) => (key === 'u4'
+      ? { kind: 'user', data: { content: [{ type: 'text', text: '/ppt-master' }] } }
+      : nodes.get(key)),
+  },
+}
+const liveTree2 = render(registrations[1].component({ useChat: (selector) => selector(liveSnapshot) }))
+check('实时提示：在跑的回合有技能 → 渲染', typeof liveTree2 === 'object' && liveTree2 !== null, true)
+
+check('样式已注入 <head>', styles.length > 0, true)
+
+console.log(`\n${failures.length === 0 ? '✓ 全部通过' : '✗ 有失败'}：${passed}/${passed + failures.length}`)
+if (failures.length > 0) {
+  console.error('\n' + failures.join('\n\n'))
+  process.exit(1)
+}
