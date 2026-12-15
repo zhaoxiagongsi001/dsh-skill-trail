@@ -8,6 +8,9 @@
  *
  * 触发条件：最新一轮还在跑（计时没有 `endTime`）**且**这一轮已经有技能。
  * 一轮结束就自动消失，让位给回答末尾那一排，不重复占地方。
+ *
+ * 与末尾那排共用同一本账本（`projection.ts`），所以交接时末尾那排一出现就是
+ * 完整内容，不会先空一下再补。
  */
 import { useMemo } from 'react'
 import { liveKeyOf, parseKey } from './projection.ts'

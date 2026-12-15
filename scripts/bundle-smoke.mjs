@@ -174,14 +174,26 @@ check('三个入口都带 label', registrations.map(r => typeof r.options.label)
 
 /* ------------------------------ 渲染组件 ------------------------------ */
 
-/** 造一个「第 3 轮用过 dsh-doc 与手打 /ppt-master」的快照。 */
+/**
+ * 造一个「第 3 轮用过 dsh-doc 与手打 /ppt-master」的快照。
+ *
+ * 0.3.0 起手势不再扫文本：名字只认用户消息节点上的 `data.skillNames`
+ * （宿主 `SkillNameProjector` 挂的事实）。所以 `content` 只为了形状真实，
+ * 真正生效的是 `skillNames`；把 `skillNames` 去掉，这一轮就不该有 `/ppt-master`。
+ */
 const nodes = new Map([
-  ['u3', { kind: 'user', data: { content: [{ type: 'text', text: '/ppt-master 开始' }] } }],
+  ['u3', { kind: 'user', data: { content: [{ type: 'text', text: '/ppt-master 开始' }], skillNames: ['ppt-master'] } }],
   ['t3', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
 ])
+/**
+ * 这个会话的节点存储对象：既是取节点的接口，也是账本的锚点
+ * （`projection.ts` 用 `snapshot.nodes` 当 WeakMap 键）。同一会话的多份快照
+ * 必须复用**同一个** store 对象，否则每次都从空账本重算，就测不到「只增不减」。
+ */
+const nodesStore = { get: (key) => nodes.get(key) }
 const snapshot = {
   locations: { getTurn: (turn) => (turn === 3 ? ['u3', 't3'] : []) },
-  nodes: { get: (key) => nodes.get(key) },
+  nodes: nodesStore,
   legacy: { partial: null, runningCalls: [], turnTimings: new Map([[4, { startTime: 1 }]]) },
   timeline: { turnOrder: [3, 4] },
 }
@@ -214,17 +226,61 @@ check('空回合不渲染', noneTree, null)
 const noHookTree = render(registrations[0].component({ turn: { turn: 3 } }))
 check('没有 useChat 时安全返回 null', noHookTree, null)
 
+/* --------------------- 新版契约：账本只增不减 / 不扫文本 --------------------- */
+
+// 账本回归：节点被裁掉（`getTurn` 返回空）后重渲染，之前算出的技能不能消失。
+// 旧版「每帧重算」正是在这里翻车 —— 窗口一滑第一个节点换了，胶囊闪一下就不见了。
+// 这里刻意只换 `locations`、复用同一个 `nodes` 对象，模拟同一会话的新一份快照。
+const prunedSnapshot = { ...snapshot, locations: { getTurn: () => [] } }
+const prunedTree = render(registrations[0].component({
+  turn: { turn: 3 },
+  useChat: (selector) => selector(prunedSnapshot),
+}))
+const prunedTexts = (prunedTree?.props?.children ?? []).flat().slice(1).map(child => child?.props?.children)
+check('裁剪后重渲染：同一 nodes 对象上胶囊仍在（账本只增不减）', prunedTexts, ['/ppt-master', 'dsh-doc'])
+
+// 防假报回归：文本里写了 `/dsh-doc`、但宿主没在 `skillNames` 里确认 → 不能显示。
+// 守的是「打了 /x、宿主根本没加载，界面却显示成已加载」。
+const textOnlyNodes = new Map([
+  ['u5', { kind: 'user', data: { content: [{ type: 'text', text: '/dsh-doc' }] } }],
+])
+const textOnlySnapshot = {
+  locations: { getTurn: (turn) => (turn === 5 ? ['u5'] : []) },
+  nodes: { get: (key) => textOnlyNodes.get(key) },
+  legacy: null,
+  timeline: { turnOrder: [5] },
+}
+const textOnlyTree = render(registrations[0].component({
+  turn: { turn: 5 },
+  useChat: (selector) => selector(textOnlySnapshot),
+}))
+check('用户消息只有文本 /dsh-doc、没有 skillNames 时不渲染（不扫文本）', textOnlyTree, null)
+
+// 中途插话（steering）与用户消息走同一条路：漏认就把「插话指定技能」整条丢了。
+const steeringNodes = new Map([
+  ['s6', { kind: 'steering', data: { content: [{ type: 'text', text: '顺便看看 /dsh-doc' }], skillNames: ['dsh-doc'] } }],
+])
+const steeringSnapshot = {
+  locations: { getTurn: (turn) => (turn === 6 ? ['s6'] : []) },
+  nodes: { get: (key) => steeringNodes.get(key) },
+  legacy: null,
+  timeline: { turnOrder: [6] },
+}
+const steeringTree = render(registrations[0].component({
+  turn: { turn: 6 },
+  useChat: (selector) => selector(steeringSnapshot),
+}))
+const steeringTexts = (steeringTree?.props?.children ?? []).flat().slice(1).map(child => child?.props?.children)
+check('steering 节点上的 skillNames 也认（手势同样带 /）', steeringTexts, ['/dsh-doc'])
+
 const liveTree = render(registrations[1].component({ useChat: useChatStub }))
 check('实时提示：第 4 轮在跑但没技能 → 不渲染', liveTree, null)
 
+// 同一会话第 4 轮开始跑、用户手打了 /ppt-master：新节点进同一个 store，共用同一本账本。
+nodes.set('u4', { kind: 'user', data: { content: [{ type: 'text', text: '/ppt-master' }], skillNames: ['ppt-master'] } })
 const liveSnapshot = {
   ...snapshot,
-  locations: { getTurn: (turn) => (turn === 4 ? ['u4', 't4'] : ['u3', 't3']) },
-  nodes: {
-    get: (key) => (key === 'u4'
-      ? { kind: 'user', data: { content: [{ type: 'text', text: '/ppt-master' }] } }
-      : nodes.get(key)),
-  },
+  locations: { getTurn: (turn) => (turn === 4 ? ['u4'] : snapshot.locations.getTurn(turn)) },
 }
 const liveTree2 = render(registrations[1].component({ useChat: (selector) => selector(liveSnapshot) }))
 check('实时提示：在跑的回合有技能 → 渲染', typeof liveTree2 === 'object' && liveTree2 !== null, true)
@@ -238,24 +294,33 @@ function kids(node) {
   return Array.isArray(child) ? child : [child]
 }
 
+/**
+ * 造一份「两轮、四个技能出现」的会话快照：第 1 轮模型加载 dsh-doc；
+ * 第 2 轮用户手打 /answer-me-with-html，随后模型又加载 dsh-doc 与 ppt-master。
+ * 手势名字同样只来自 `skillNames`，不再看文本。
+ */
 const sessionNodes = new Map([
   ['t1', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
-  ['u2', { kind: 'user', data: { content: [{ type: 'text', text: '/answer-me-with-html 顺便' }] } }],
+  ['u2', { kind: 'user', data: { content: [{ type: 'text', text: '/answer-me-with-html 顺便' }], skillNames: ['answer-me-with-html'] } }],
   ['t2', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
   ['t3', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"ppt-master"}' } } } }],
 ])
 const turnKeys = { 1: ['t1'], 2: ['u2', 't2', 't3'] }
+/** 本会话自己的账本锚点（与上面那份快照的 store 无关，互不串账）。 */
+const sessionStore = { get: (key) => sessionNodes.get(key) }
 const sessionSnapshot = {
   timeline: { turnOrder: [1, 2] },
   locations: { getTurn: (turn) => turnKeys[turn] ?? [] },
-  nodes: { get: (key) => sessionNodes.get(key) },
+  nodes: sessionStore,
   legacy: null,
 }
 const headerUseChat = (selector) => selector(sessionSnapshot)
 
+/** 空会话：没有回合、没有节点 → 头部入口整块不出现。 */
+const emptyStore = { get: () => undefined }
 const emptyHeader = render(registrations[2].component({
   useChat: (selector) => selector({
-    timeline: { turnOrder: [] }, locations: { getTurn: () => [] }, nodes: { get: () => undefined }, legacy: null,
+    timeline: { turnOrder: [] }, locations: { getTurn: () => [] }, nodes: emptyStore, legacy: null,
   }),
   sessionId: 'empty',
 }))

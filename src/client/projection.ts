@@ -4,18 +4,29 @@
  * 这里不 import React、不碰 DOM、不读宿主服务，所以能在 Node 里直接断言
  * （`scripts/model-check.mjs`），不用等真机试才知道口径对不对。
  *
- * 数据从哪来（0.2.2-rc.5 源码依据，见 `docs/M0-扩展点核实.md`）：
- *   - 一轮的节点清单：`snapshot.locations.getTurn(turn)`（不用从头扫全表）；
- *   - 工具调用：`snapshot.nodes.get(key)` 的 `tool-call` 节点，技能名在
- *     `data.root` 里（已落地取 `root.call.argsRaw`，执行中取 `root.argsRaw`）；
- *   - 流式中的半成品：`snapshot.legacy.partial.blocks`（同一回合时兜底）；
- *   - 用户手势：这一轮用户消息文本里的 `/技能名`（宿主会直接把技能正文注入，
- *     不产生 `skill` 工具调用）。
+ * ## 0.3.0 起的两条口径
  *
- * 编码约定（决定了这里为什么不需要第二个真值来源）：
- *   一个回合的技能序列被压成**一个字符串** —— `['/ppt-master', 'dsh-doc']`
- *   → `"/ppt-master|dsh-doc"`。带 `/` 前缀的是用户手势，不带的是模型自己调的。
- *   字符串是原始值：React 用 `Object.is` 比较选择器返回，值没变就不重渲染。
+ * 1. **手势（`/技能名`）只认宿主给的事实**：宿主在 `agent/pre-step` 里把技能正文
+ *    注入成 `source.kind === 'skill-invocation'` 的用户消息，Chat 投影再把名字挂到
+ *    同批次用户消息节点的 `data.skillNames` 上（`chat-snapshot-builder.ts` 的
+ *    `SkillNameProjector`）。本模块直接读这个字段，**不再自己拿正则扫文本** ——
+ *    宿主自己的手势语法是「`/name` 后面必须是空白或行尾」，插件若按更宽的正则猜，
+ *    就会把「打了 `/x中文`、宿主根本没加载」的情况显示成已加载。
+ * 2. **模型加载的技能看 `skill` 工具调用**：工具名匹配 `isSkillTool`，名字从参数
+ *    `{"name":"…"}` 取；流式未闭合时用正则兜一次。
+ *
+ * ## 为什么不再是「每次重算」
+ *
+ * 旧版按快照重新数一遍节点，缓存键是「回合号 + 本轮第一个节点 key」。上下文压缩
+ * 让窗口滑动后，第一个节点换了 → 缓存键对不上 → 从头算 → 被裁掉的节点读不到 →
+ * 算成「没用技能」→ 界面上的胶囊行闪一下就不见了。
+ *
+ * 现在改成**账本**：结果按回合记在内存里，只增不减；每次发布只处理「节点对象换了
+ * 的那几个」（同一节点的对象引用不变就直接跳过）。窗口滑动、组件重挂载、上下文
+ * 压缩都不会让已经出现过的技能消失。
+ *
+ * 账本锚点用 `snapshot.nodes` 这个对象：它是每个会话一份、跨发布不换引用的
+ * （`ChatSnapshotBuilder.store`），所以既隔离会话，又能在会话销毁时被 WeakMap 回收。
  */
 
 /** 技能调用的工具名（DSH 里技能加载就是一次工具名 = skill 的调用）。 */
@@ -24,20 +35,14 @@ export const SKILL_TOOL = 'skill'
 /** 序列化分隔符。技能名只含 `[a-z0-9-]`，不可能撞上 `|`。 */
 const SEP = '|'
 
-/**
- * 用户手打的技能手势：`/技能名`。
- *
- * 前面必须是行首或空白；后面允许行尾、空白、中文标点或汉字 —— 中文输入法里
- * 「/ppt-master做PPT」不带空格是常态，旧规则要求后面必须空白，这种写法会被漏掉。
- * 斜杠和点仍然不算边界，所以 `/usr/local/bin`、`1/2` 这类不会被误认。
- */
-const GESTURE = /(^|[\s\u3000])\/([a-z0-9][a-z0-9._-]*)(?=$|[\s\u3000，。、；：！？）】》“”‘’"']|[\u4e00-\u9fff])/gu
-
 /** 空结果：同一个只读实例，省掉每次新建数组。 */
 const EMPTY: readonly string[] = Object.freeze([])
 
 /** 渲染项的空结果（与 EMPTY 分开，避免类型断言）。 */
 const EMPTY_ITEMS: readonly { name: string; gesture: boolean }[] = Object.freeze([])
+
+/** 编码后的空结果（与 EMPTY 同义，便于阅读）。 */
+export const EMPTY_KEY = ''
 
 /* ------------------------------ 基础判定 ------------------------------ */
 
@@ -82,51 +87,154 @@ export function skillNameFromArgs(argsRaw: unknown): string {
   return ''
 }
 
-/**
- * 从一段文本里取用户手打的 `/技能名`。
- * @param text - 用户消息正文。
- * @returns 技能名列表，按出现顺序，已去重。
- */
-export function skillsInText(text: unknown): readonly string[] {
-  if (typeof text !== 'string' || text.indexOf('/') === -1) return EMPTY
-  const found: string[] = []
-  const pattern = new RegExp(GESTURE.source, GESTURE.flags)
-  let match = pattern.exec(text)
-  while (match !== null) {
-    const name = match[2]
-    // 纯数字（`/2`）与斜杠路径（`/.cache`）不是技能名。
-    if (name !== '' && /[a-z]/u.test(name) && found.indexOf(name) === -1) found.push(name)
-    match = pattern.exec(text)
-  }
-  return found.length === 0 ? EMPTY : found
+/* ------------------------------ 账本结构 ------------------------------ */
+
+/** 一轮的技能账本：名字 → 次数与来源，外加「已处理过哪些节点」。 */
+interface TurnRecord {
+  /** 名字，按首次出现顺序。 */
+  readonly order: string[]
+  /** 名字 → 次数与是否含手势来源。 */
+  readonly counts: Map<string, { count: number; gesture: boolean }>
+  /**
+   * 已经处理过的节点对象。
+   *
+   * 用 WeakMap 按**对象引用**记，而不是按 key 存节点本身：节点是不可变值，
+   * 内容一变宿主就换新对象，所以「引用没变 = 内容没变」；而 WeakMap 不持有
+   * 节点引用，窗口滑走后节点能被正常回收（按 key 存 Map 会把整棵节点树钉在内存里）。
+   * 重处理是安全的：所有累计都按出现标识去重，重复折同一节点不会多算。
+   */
+  readonly seenNodes: WeakMap<object, true>
+  /** 已计过的出现标识（callId / 手势节点 / 流式半成品），用于「同一次调用只算一次」。 */
+  readonly seenIds: Set<string>
+  /** 编码缓存：账本一变就置 null，下次取用时重算（保证引用稳定）。 */
+  encoded: readonly string[] | null
+  /**
+   * 上一次整轮扫完时的快速校验：这一轮 `getTurn` 返回的键数组引用、节点数、
+   * 首尾节点对象。三样都没变就整轮跳过（见 `foldTurn`）。
+   */
+  scanKeys: readonly unknown[] | null
+  scanCount: number
+  scanFirst: object | null
+  scanLast: object | null
 }
 
-/* ------------------------------ 快照读取 ------------------------------ */
+/** 一个会话的账本：按回合号存。 */
+interface SessionLedger {
+  readonly turns: Map<number, TurnRecord>
+}
 
+/** 单个会话账本里最多保留多少轮（超了从最早的丢）。 */
+const TURN_LIMIT = 5000
+
+/**
+ * 会话 → 账本。
+ *
+ * 键是 `snapshot.nodes`：每个会话一份、跨发布不换引用，会话销毁后自动回收，
+ * 所以既不会串会话，也不会无限涨内存。
+ */
+const LEDGERS = new WeakMap<object, SessionLedger>()
+
+/* ------------------------------ 小工具 ------------------------------ */
+
+/**
+ * 把任意值收窄成「可以点属性的对象」。
+ * @param value - 待收窄的值。
+ * @returns 记录对象；不是对象时返回 null。
+ */
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' ? value as Record<string, unknown> : null
 }
 
-/** 从工具调用根节点上取技能名与调用 id；不是技能调用时两者都为空。 */
-interface SkillRef {
-  /** 技能名；取不到为空串。 */
-  readonly name: string
-  /** 这次调用的 callId；同一个调用在快照里可能出现两份，用它去重。 */
-  readonly callId: string
+/**
+ * 取快照的节点存储。
+ * @param snapshot - Chat 快照根对象。
+ * @returns 节点存储对象；形状不对返回 null。
+ */
+function nodesOf(snapshot: unknown): (Record<string, unknown> & { get: (key: unknown) => unknown }) | null {
+  const root = asRecord(snapshot)
+  const nodes = asRecord(root?.nodes)
+  if (nodes === null || typeof nodes.get !== 'function') return null
+  return nodes as Record<string, unknown> & { get: (key: unknown) => unknown }
 }
 
-/** 空结果（同一实例）。 */
-const EMPTY_SKILL: SkillRef = { name: '', callId: '' }
+/**
+ * 取（必要时创建）某一轮的账本。
+ * @param snapshot - Chat 快照。
+ * @param turn - 回合号。
+ * @returns 账本；快照形状不认识时返回 null。
+ */
+function recordOf(snapshot: unknown, turn: number): TurnRecord | null {
+  const nodes = nodesOf(snapshot)
+  if (nodes === null || !Number.isFinite(turn) || turn < 0) return null
+  const store = asRecord(snapshot)?.nodes as object
+  let ledger = LEDGERS.get(store)
+  if (ledger === undefined) {
+    ledger = { turns: new Map() }
+    LEDGERS.set(store, ledger)
+  }
+  const existing = ledger.turns.get(turn)
+  if (existing !== undefined) return existing
+  const created: TurnRecord = {
+    order: [],
+    counts: new Map(),
+    seenNodes: new WeakMap(),
+    seenIds: new Set(),
+    encoded: null,
+    scanKeys: null,
+    scanCount: -1,
+    scanFirst: null,
+    scanLast: null,
+  }
+  ledger.turns.set(turn, created)
+  if (ledger.turns.size > TURN_LIMIT) {
+    const oldest = ledger.turns.keys().next().value
+    if (oldest !== undefined) ledger.turns.delete(oldest)
+  }
+  return created
+}
 
 /**
- * 一个 `tool-call` 节点（或 `runningCalls` 项）对应的技能名。
- * @param root - `data.root` / 运行中的调用对象。
+ * 记一次技能出现。
+ *
+ * 「同一次出现只算一次」由 `id` 保证：调用传 callId，手势传「节点 key + 名字」。
+ * 同名既被手打又被模型调用时，只累加一次并保留「你指定的」标记（手势语义更明确）。
+ * @param record - 这一轮的账本。
+ * @param name - 技能名。
+ * @param gesture - 是否来自用户 `/技能名` 手势。
+ * @param id - 去重标识；空串表示不参与去重。
+ */
+function push(record: TurnRecord, name: string, gesture: boolean, id: string): void {
+  if (typeof name !== 'string' || name === '') return
+  if (id !== '') {
+    if (record.seenIds.has(id)) return
+    record.seenIds.add(id)
+  }
+  const hit = record.counts.get(name)
+  if (hit === undefined) {
+    record.counts.set(name, { count: 1, gesture })
+    record.order.push(name)
+    record.encoded = null
+    return
+  }
+  if (hit.gesture !== gesture) {
+    hit.gesture = true
+    record.encoded = null
+    return
+  }
+  hit.count += 1
+}
+
+/* ------------------------------ 单节点投影 ------------------------------ */
+
+/**
+ * 一个已落地/执行中的 `tool-call` 节点对应的技能名。
+ * @param root - `data.root`（ToolCallBlock）。
  * @returns 技能名与 callId；不是技能调用或名字未知时都为空串。
  */
-function skillOfToolRoot(root: unknown): SkillRef {
+function skillOfToolRoot(root: unknown): { name: string; callId: string } {
   const record = asRecord(root)
-  if (record === null) return EMPTY_SKILL
-  if (!isSkillTool(record.name)) return EMPTY_SKILL
+  if (record === null) return { name: '', callId: '' }
+  if (!isSkillTool(record.name)) return { name: '', callId: '' }
   const callId = typeof record.callId === 'string' ? record.callId : ''
   // 已落地：参数挂在 `call` 上；调用头滑出窗口时 `call` 为 null，名字不可知。
   const call = asRecord(record.call)
@@ -140,277 +248,173 @@ function skillOfToolRoot(root: unknown): SkillRef {
 }
 
 /**
- * 助手块里的技能调用（流式进行中的半成品走这条路）。
- *
- * 注意：同一个调用会同时出现在 `tool-call` 节点和助手消息的 `blocks` 里，
- * 两处 `callId` 相同，由 `push` 去重。
+ * 收下助手块里的技能调用（流式进行中的半成品走这条路）。
+ * @param record - 这一轮的账本。
  * @param blocks - `AssistantBlock[]`。
- * @param push - 收下一条（带 callId）。
+ * @param prefix - 去重标识前缀（区分节点来源）。
  */
-function collectFromBlocks(blocks: unknown, push: (name: string, callId: string) => void): void {
+function foldBlocks(record: TurnRecord, blocks: unknown, prefix: string): void {
   if (!Array.isArray(blocks)) return
-  for (const block of blocks) {
-    const record = asRecord(block)
-    if (record === null) continue
-    if (record.kind !== 'tool-call') continue
-    if (!isSkillTool(record.name)) continue
-    const name = skillNameFromArgs(record.argsRaw)
-    if (name !== '') push(name, typeof record.callId === 'string' ? record.callId : '')
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = asRecord(blocks[index])
+    if (block === null || block.kind !== 'tool-call') continue
+    if (!isSkillTool(block.name)) continue
+    const name = skillNameFromArgs(block.argsRaw)
+    if (name === '') continue
+    const callId = typeof block.callId === 'string' ? block.callId : ''
+    push(record, name, false, callId !== '' ? callId : `${prefix}:${index}:${name}`)
   }
 }
 
 /**
- * 人类消息里的技能手势。
- * @param content - `ContentBlock[]`。
- * @param push - 收下一条（手势）。
+ * 把「宿主已确认的手势技能」收进账本。
+ *
+ * 名字来自用户消息节点的 `data.skillNames`（0.3.0 起由 `SkillNameProjector` 挂上），
+ * 是宿主真正注入过技能的权威名单，插件不再扫文本猜。
+ * @param record - 这一轮的账本。
+ * @param names - `data.skillNames`。
+ * @param key - 节点 key（去重用：同一节点的同一名字只算一次）。
  */
-function collectFromContent(content: unknown, push: (name: string) => void): void {
-  if (!Array.isArray(content)) return
-  for (const block of content) {
-    const record = asRecord(block)
-    if (record === null) continue
-    if (record.type !== 'text' || typeof record.text !== 'string') continue
-    for (const name of skillsInText(record.text)) push(name)
+function foldGestureNames(record: TurnRecord, names: unknown, key: string): void {
+  if (!Array.isArray(names)) return
+  for (const candidate of names) {
+    if (typeof candidate !== 'string') continue
+    push(record, candidate, true, `g:${key}:${candidate}`)
   }
 }
 
-/** 人类发言的节点种类（现版本是 user，另三种是同一语义的邻居）。 */
-const HUMAN_KINDS = new Set(['user', 'steering', 'turn-trigger', 'context'])
-
-/* ------------------------------ 主投影 ------------------------------ */
-
 /**
- * 一轮的技能账本：技能名 → 出现次数与来源，键按首次出现顺序排列。
- *
- * 与「只留一条」的展示口径分开：回答末尾那一排要的是去重后的名字，会话头部
- * 要的是**次数**（同名调两次就是 ×2），所以这里保存计数，展示层各取所需。
+ * 处理一个节点（只在节点对象换过引用时调用）。
+ * @param record - 这一轮的账本。
+ * @param key - 节点 key。
+ * @param node - Chat 节点。
  */
-export interface TurnBucket {
-  /** 技能名 → 次数与是否含手势来源。 */
-  readonly counts: Map<string, { count: number; gesture: boolean }>
-  /** 首次出现顺序的编码条目（手势带 `/` 前缀），同名只留一条。 */
-  readonly keys: readonly string[]
+function foldNode(record: TurnRecord, key: string, node: Record<string, unknown>): void {
+  const kind = node.kind
+  const data = asRecord(node.data)
+  if (kind === 'tool-call') {
+    const hit = skillOfToolRoot(data?.root)
+    if (hit.name === '') return
+    push(record, hit.name, false, hit.callId !== '' ? hit.callId : `k:${key}:${hit.name}`)
+    return
+  }
+  if (kind === 'user' || kind === 'steering') {
+    foldGestureNames(record, data?.skillNames, key)
+    return
+  }
+  if (kind === 'assistant-step') {
+    foldBlocks(record, data?.blocks, key)
+  }
 }
 
-/** 空账本：同一实例，省掉每次新建。 */
-const EMPTY_BUCKET: TurnBucket = { counts: new Map(), keys: EMPTY }
+/* ------------------------------ 折叠入口 ------------------------------ */
 
 /**
- * 收集某一轮加载的技能与次数。
- *
- * 同名既被手打又被模型调用时，`gesture` 置真（手势语义更明确），次数照常累加。
- * @param snapshot - Chat 快照（形状宽松，缺字段一律当空）。
+ * 取某一回合的节点 key 列表（形状不认识时返回空）。
+ * @param snapshot - Chat 快照根对象。
  * @param turn - 回合号。
- * @param keyList - 该回合的节点 key 列表（调用方已取好，避免重复 `getTurn`）。
- * @returns 该轮账本。
+ * @returns 节点 key 列表。
  */
-function computeTurnBucket(
-  snapshot: unknown,
-  turn: number,
-  keyList: readonly unknown[] = EMPTY,
-): TurnBucket {
-  if (!Number.isFinite(turn) || turn < 0) return EMPTY_BUCKET
-  const root = asRecord(snapshot)
-  if (root === null) return EMPTY_BUCKET
-
-  const counts = new Map<string, { count: number; gesture: boolean }>()
-  /** 已计过的 callId：同一个调用在快照里有两份（独立节点 + 助手块），只算一次。 */
-  const seenCalls = new Set<string>()
-
-  const push = (name: string, gesture: boolean, callId = ''): void => {
-    if (typeof name !== 'string' || name === '') return
-    if (callId !== '') {
-      if (seenCalls.has(callId)) return
-      seenCalls.add(callId)
-    }
-    const hit = counts.get(name)
-    if (hit === undefined) {
-      counts.set(name, { count: 1, gesture })
-      return
-    }
-    // 同名但来源不同（你手打 `/x`，模型又调了 x）只算一次，保留「你指定的」标记。
-    if (hit.gesture !== gesture) {
-      hit.gesture = true
-      return
-    }
-    hit.count += 1
-  }
-
-  const nodes = asRecord(root.nodes)
-  const keys = keyList
-
-  if (Array.isArray(keys)) {
-    for (const key of keys) {
-      const node = typeof nodes?.get === 'function'
-        ? asRecord((nodes.get as (k: unknown) => unknown)(key))
-        : null
-      if (node === null) continue
-      const kind = node.kind
-      if (kind === 'tool-call') {
-        const data = asRecord(node.data)
-        const hit = skillOfToolRoot(data?.root)
-        if (hit.name !== '') push(hit.name, false, hit.callId)
-        continue
-      }
-      if (kind === 'assistant-step') {
-        const data = asRecord(node.data)
-        collectFromBlocks(data?.blocks, (name, callId) => push(name, false, callId))
-        continue
-      }
-      if (typeof kind === 'string' && HUMAN_KINDS.has(kind)) {
-        const data = asRecord(node.data)
-        collectFromContent(data?.content ?? node.content, (name) => push(name, true))
-      }
-    }
-  }
-
-  // 流式兜底：正在写的这一步还没落成 tool-call 节点时，从 partial 里捞。
-  const legacy = asRecord(root.legacy)
-  const partial = asRecord(legacy?.partial)
-  if (partial !== null && partial.turn === turn) {
-    collectFromBlocks(partial.blocks, (name, callId) => push(name, false, callId))
-  }
-
-  if (counts.size === 0) return EMPTY_BUCKET
-  const encoded: string[] = []
-  for (const [name, stat] of counts) encoded.push(stat.gesture ? `/${name}` : name)
-  return { counts, keys: encoded }
-}
-
-/* ------------------------------ 缓存与选择器 ------------------------------ */
-
-/** 取某一回合的节点 key 列表（形状不认识时返回空）。 */
 function turnKeysOf(snapshot: Record<string, unknown>, turn: number): readonly unknown[] {
   const locations = asRecord(snapshot.locations)
-  const keys = typeof locations?.getTurn === 'function'
-    ? locations.getTurn(turn) as unknown
-    : EMPTY
+  if (locations === null || typeof locations.getTurn !== 'function') return EMPTY
+  const keys = (locations.getTurn as (turn: number) => unknown).call(locations, turn)
   return Array.isArray(keys) ? keys : EMPTY
 }
 
 /**
- * 一个节点的「内容细节」：阶段 + 参数长度（或 assistant 块数 + 末块参数长度）。
+ * 把这一轮里「新增或换过引用」的节点折进账本。
  *
- * 关键点：**参数到达不会新增节点**，只会让同一个节点的内容变长。旧版指纹只看
- * 「节点个数 + 最后节点锚号」，于是参数到了也判成「没变」，统计要等下一个节点
- * 出现才刷新 —— 这就是「技能用了、统计反应一会才出来」的根因。
- * @param node - Chat 节点。
- * @returns 细节串。
- */
-function turnDetailOf(node: unknown): string {
-  const record = asRecord(node)
-  if (record === null) return ''
-  const anchor = typeof record.anchorSeq === 'number' ? record.anchorSeq : ''
-  const data = asRecord(record.data)
-  const root = asRecord(data?.root)
-  if (root !== null) {
-    const phase = typeof root.phase === 'string' ? root.phase : ''
-    const call = asRecord(root.call)
-    const args = typeof root.argsRaw === 'string'
-      ? root.argsRaw
-      : typeof call?.argsRaw === 'string' ? call.argsRaw : ''
-    return `${String(anchor)}:${phase}:${args.length}`
-  }
-  const blocks = data?.blocks
-  if (Array.isArray(blocks)) {
-    const last = asRecord(blocks[blocks.length - 1])
-    const args = typeof last?.argsRaw === 'string' ? last.argsRaw.length : 0
-    return `${String(anchor)}:b${blocks.length}:${args}`
-  }
-  return String(anchor)
-}
-
-/**
- * 一轮的内容指纹：节点个数 + 最后节点 key + 最后节点的内容细节。
+ * 增量两层：
+ * 1. `seenNodes` 记住上次处理的节点对象，引用没变就整格跳过（不重新解析）；
+ * 2. 整轮快速通道 —— 扫完一轮后记下这一轮 `getTurn` 返回的键数组引用、节点数、
+ *    首尾节点对象；下次三样全都没变就整轮不扫，只看 partial。
  *
- * 相对旧版多出来的就是「内容细节」，让「同一节点参数变长」也能被感知；
- * 已定型的回合（回合结束后内容不再变）命中率接近 100%，成本 O(1)。
+ * 快速通道依赖宿主的事实（0.3.0-rc.2 源码）：内容变化走 `touch`，它会把该轮的键数组
+ * `[...keys]` 复制一份换新引用；结构变化走 `rebuild`，键序列变了就换新数组；节点
+ * 内容变了对象引用也变（`tool.ts` 的 `buildViewNode` 只在 root 相同才复用当前节点，
+ * `withSkillNames` 换名单时也是 `{ ...candidate, data }` 新建）。所以键数组引用相同 +
+ * 首尾节点对象相同 = 整轮没动过。唯一的薄弱假设是 `replace` 全量重建：它键序列
+ * 没变可能复用旧数组，但重建出来的节点是新对象、首尾会失配，仍然走全扫。
+ * 这样每帧代价从「全部回合的全部节点」降回「回合数 + 正在变的那一轮节点数」。
+ * 若宿主哪天换成一个每次都新建键数组的实现，这里只是退回全扫，不会算错。
  * @param snapshot - Chat 快照根对象。
- * @param keyList - 该回合节点 key 列表。
- * @returns 指纹串。
- */
-function turnStampOf(snapshot: Record<string, unknown>, keyList: readonly unknown[]): string {
-  if (keyList.length === 0) return '0'
-  const last = keyList[keyList.length - 1]
-  const nodes = asRecord(snapshot.nodes)
-  const node = typeof nodes?.get === 'function'
-    ? (nodes.get as (k: unknown) => unknown)(last)
-    : null
-  return `${keyList.length}:${String(last)}:${turnDetailOf(node)}`
-}
-
-/**
- * 一回合的缓存键：回合号 + 该回合第一个节点 key。
- *
- * 节点 key 是全局唯一的事件标识，所以跨会话不会串；不含节点个数，是为了让
- * 「压缩后窗口变短」仍能找回同一轮之前算出的结果。
  * @param turn - 回合号。
- * @param keyList - 该回合节点 key 列表。
- * @returns 缓存键。
+ * @param record - 这一轮的账本。
  */
-function turnCacheKey(turn: number, keyList: readonly unknown[]): string {
-  const first = keyList.length > 0 ? String(keyList[0]) : ''
-  return `${turn}|${first}`
-}
-
-/** 回合账本缓存条目。 */
-interface TurnCacheEntry {
-  readonly stamp: string
-  readonly bucket: TurnBucket
+function foldTurn(snapshot: Record<string, unknown>, turn: number, record: TurnRecord): void {
+  const nodes = nodesOf(snapshot)
+  if (nodes === null) return
+  const keys = turnKeysOf(snapshot, turn)
+  const count = keys.length
+  const get = nodes.get as (key: unknown) => unknown
+  const first = count > 0 ? asRecord(get.call(nodes, keys[0])) : null
+  const last = count > 1 ? asRecord(get.call(nodes, keys[count - 1])) : first
+  const unchanged = record.scanKeys === keys && record.scanCount === count
+    && record.scanFirst === first && record.scanLast === last
+  if (!unchanged) {
+    for (const key of keys) {
+      const node = asRecord(get.call(nodes, key))
+      if (node === null) continue
+      if (record.seenNodes.has(node)) continue
+      record.seenNodes.set(node, true)
+      foldNode(record, String(key), node)
+    }
+    record.scanKeys = keys
+    record.scanCount = count
+    record.scanFirst = first
+    record.scanLast = last
+  }
+  // 流式兜底：正在写的这一步还没落成节点时，从 partial 里捞。
+  const legacy = asRecord(snapshot.legacy)
+  const partial = asRecord(legacy?.partial)
+  if (partial !== null && partial.turn === turn) {
+    foldBlocks(record, partial.blocks, 'p')
+  }
 }
 
 /**
- * 跨快照的回合账本缓存。
+ * 编码一轮账本：`['/ppt-master', 'dsh-doc']` → `"/ppt-master|dsh-doc"`。
  *
- * 旧版是「快照 → 回合」的 WeakMap，等于每个新快照都要把所有回合重算一遍；
- * 长会话里每回合一个组件，流式时每帧几百次重算。改成按回合缓存后，只有
- * 指纹真的变了的回合才重算。
+ * 只有一个数据来源，所以不需要第二套真值；编码结果为原始值，React 用
+ * `Object.is` 比较，值没变就不重渲染。数组本身按账本缓存，引用也稳定。
+ * @param record - 这一轮的账本。
+ * @returns 编码后的条目；没有技能时返回空数组。
  */
-const TURN_CACHE = new Map<string, TurnCacheEntry>()
-
-/** 缓存上限：超了从最早的开始丢（Map 保持插入顺序）。 */
-const TURN_CACHE_LIMIT = 4000
+function encodeTurn(record: TurnRecord): readonly string[] {
+  if (record.order.length === 0) return EMPTY
+  const cached = record.encoded
+  if (cached !== null) return cached
+  const encoded = record.order.map((name) => (record.counts.get(name)?.gesture === true ? `/${name}` : name))
+  record.encoded = encoded
+  return encoded
+}
 
 /**
- * 带缓存的账本入口。
- *
- * 内容被裁（上下文压缩后调用头丢失、`call` 变 null）导致这一轮算空时，
- * **沿用之前记住的非空结果** —— 统计宁可多，不能因为窗口滑动就凭空变少。
+ * 取一轮的账本（并先把新节点折进去）。
  * @param snapshot - Chat 快照。
  * @param turn - 回合号。
- * @returns 该轮账本。
+ * @returns 账本；拿不到时返回 null。
  */
-function bucketOf(snapshot: unknown, turn: number): TurnBucket {
+function bucketOf(snapshot: unknown, turn: number): TurnRecord | null {
+  const record = recordOf(snapshot, turn)
+  if (record === null) return null
   const root = asRecord(snapshot)
-  if (root === null || !Number.isFinite(turn) || turn < 0) return EMPTY_BUCKET
-  const keyList = turnKeysOf(root, turn)
-  const cacheKey = turnCacheKey(turn, keyList)
-  const stamp = turnStampOf(root, keyList)
-  const cached = TURN_CACHE.get(cacheKey)
-  if (cached !== undefined && cached.stamp === stamp) return cached.bucket
-  const computed = computeTurnBucket(root, turn, keyList)
-  // 这一轮以前有技能、现在算不出来（调用头被裁）→ 用记住的那份，别让统计变少。
-  if (computed.counts.size === 0 && cached !== undefined && cached.bucket.counts.size > 0) {
-    // 顺手把指纹前进到当前值：下次同样的快照直接命中，不再重复做一次空计算。
-    TURN_CACHE.set(cacheKey, { stamp, bucket: cached.bucket })
-    return cached.bucket
-  }
-  TURN_CACHE.set(cacheKey, { stamp, bucket: computed })
-  if (TURN_CACHE.size > TURN_CACHE_LIMIT) {
-    const oldest = TURN_CACHE.keys().next().value
-    if (oldest !== undefined) TURN_CACHE.delete(oldest)
-  }
-  return computed
+  if (root !== null) foldTurn(root, turn, record)
+  return record
 }
+
+/* ------------------------------ 对外投影 ------------------------------ */
 
 /**
  * 某一轮实际加载的技能，按首次出现顺序、同名只留一条（回答末尾那一排用）。
  * @param snapshot - Chat 快照。
  * @param turn - 回合号。
- * @returns 编码后的条目（同一快照同一回合返回同一实例）。
+ * @returns 编码后的条目（账本没变时返回同一实例）。
  */
 export function viewOf(snapshot: unknown, turn: number): readonly string[] {
-  return bucketOf(snapshot, turn).keys
+  const record = bucketOf(snapshot, turn)
+  return record === null ? EMPTY : encodeTurn(record)
 }
 
 /**
@@ -429,22 +433,22 @@ export function collectTurnSkills(snapshot: unknown, turn: number): readonly str
  * @param turn - 回合号。
  * @returns 名字 → 次数与来源。
  */
-export function turnCountsOf(snapshot: unknown, turn: number): TurnBucket['counts'] {
-  return bucketOf(snapshot, turn).counts
+export function turnCountsOf(snapshot: unknown, turn: number): Map<string, { count: number; gesture: boolean }> {
+  const record = bucketOf(snapshot, turn)
+  return record === null ? new Map() : record.counts
 }
 
 /**
  * 选择器返回值：把一回合的技能压成一个字符串。
  *
- * 返回原始值而不是数组，是为了让 React 的 `Object.is` 能判定「没变」——
- * 数组每次新建实例，会让每个快照都重渲染一次。
+ * 返回原始值而不是数组，是为了让 React 的 `Object.is` 能判定「没变」。
  * @param snapshot - Chat 快照。
  * @param turn - 回合号。
  * @returns 以 `|` 连接的条目串；空回合为空串。
  */
 export function keyOf(snapshot: unknown, turn: number): string {
   const names = viewOf(snapshot, turn)
-  return names.length === 0 ? '' : names.join(SEP)
+  return names.length === 0 ? EMPTY_KEY : names.join(SEP)
 }
 
 /**
@@ -518,54 +522,21 @@ export interface SessionView {
 const EMPTY_VIEW: SessionView = { skills: EMPTY as never, totalCalls: 0 }
 
 /**
- * 头部统计的节流窗口（毫秒）。
- *
- * 进行中的回合只要「没有新增节点」（指纹不变），窗口内复用上一次汇总 ——
- * 出字时不再逐帧扫全表，数字最多晚半拍。换了新节点立即重算。
- */
-const SWEEP_MS = 180
-
-/** 每个会话上一次汇总的结果，用于节流。 */
-interface SweepEntry {
-  readonly at: number
-  readonly throttleKey: string
-  readonly stamp: string
-  readonly view: SessionView
-}
-
-const SWEEP = new Map<string, SweepEntry>()
-
-/**
  * 本会话（所有回合）的技能汇总，按最后使用倒序。
  *
- * 每回合走 `bucketOf` 的跨快照缓存（指纹含「最后节点参数长度」，参数到达即失效），
- * 所以统计不再等下一个节点出现才刷新；上下文压缩丢了调用头时，用记住的历史兜底。
+ * 只读账本、不扫节点：每轮的账本已经在 `bucketOf` 里增量折好，这里只是把
+ * 现有回合按顺序拼起来，所以没有再需要「节流」来压成本，也不会出现数字晚半拍。
  * @param snapshot - Chat 快照。
- * @param sessionId - 会话 id（节流分桶用；为空时按单一桶处理）。
+ * @param sessionId - 会话 id（保留参数：账本已按节点存储隔离会话）。
  * @returns 汇总；没有技能时返回空汇总。
  */
 export function sessionViewOf(snapshot: unknown, sessionId: string): SessionView {
+  void sessionId
   const root = asRecord(snapshot)
   if (root === null) return EMPTY_VIEW
   const timeline = asRecord(root.timeline)
   const order = timeline?.turnOrder
   if (!Array.isArray(order) || order.length === 0) return EMPTY_VIEW
-
-  const bucketKey = sessionId === '' ? '_' : sessionId
-  const running = runningTurnOf(root)
-  const now = Date.now()
-  const runningKeys = running === null ? EMPTY : turnKeysOf(root, running)
-  const runningStamp = running === null ? '' : turnStampOf(root, runningKeys)
-  const throttleKey = running === null ? '' : `${bucketKey}|${running}`
-
-  const swept = SWEEP.get(bucketKey)
-  if (swept !== undefined
-    && running !== null
-    && swept.throttleKey === throttleKey
-    && swept.stamp === runningStamp
-    && now - swept.at < SWEEP_MS) {
-    return swept.view
-  }
 
   /** 名字 → 累计次数、来源、最后一次出现的序号。 */
   const acc = new Map<string, { gesture: boolean; count: number; last: number }>()
@@ -574,8 +545,9 @@ export function sessionViewOf(snapshot: unknown, sessionId: string): SessionView
 
   for (const turn of order) {
     if (typeof turn !== 'number') continue
-    const bucket = bucketOf(root, turn)
-    for (const [name, stat] of bucket.counts) {
+    const record = bucketOf(root, turn)
+    if (record === null) continue
+    for (const [name, stat] of record.counts) {
       ordinal += 1
       totalCalls += stat.count
       const hit = acc.get(name)
@@ -589,18 +561,12 @@ export function sessionViewOf(snapshot: unknown, sessionId: string): SessionView
     }
   }
 
-  if (acc.size === 0) {
-    SWEEP.set(bucketKey, { at: now, throttleKey, stamp: runningStamp, view: EMPTY_VIEW })
-    return EMPTY_VIEW
-  }
+  if (acc.size === 0) return EMPTY_VIEW
   const skills: SkillStat[] = [...acc]
     .sort((left, right) => right[1].last - left[1].last)
     .map(([name, stat]) => ({ name, gesture: stat.gesture, count: stat.count }))
-  const view: SessionView = { skills, totalCalls }
-  SWEEP.set(bucketKey, { at: now, throttleKey, stamp: runningStamp, view })
-  return view
+  return { skills, totalCalls }
 }
-
 
 /**
  * 选择器返回值：把会话汇总压成一个字符串。
@@ -613,10 +579,10 @@ export function sessionViewOf(snapshot: unknown, sessionId: string): SessionView
  */
 export function sessionKeyOf(snapshot: unknown, sessionId: string): string {
   const view = sessionViewOf(snapshot, sessionId)
-  if (view.skills.length === 0) return ''
+  if (view.skills.length === 0) return EMPTY_KEY
   return view.skills
     .map((skill) => `${skill.gesture ? '/' : ''}${skill.name}*${skill.count}`)
-    .join('|')
+    .join(SEP)
 }
 
 /**
@@ -628,7 +594,7 @@ export function parseSessionKey(key: unknown): SessionView {
   if (typeof key !== 'string' || key === '') return EMPTY_VIEW
   const skills: SkillStat[] = []
   let totalCalls = 0
-  for (const part of key.split('|')) {
+  for (const part of key.split(SEP)) {
     if (part === '') continue
     const star = part.lastIndexOf('*')
     const raw = star === -1 ? part : part.slice(0, star)
@@ -650,17 +616,14 @@ export function parseSessionKey(key: unknown): SessionView {
  */
 export function liveKeyOf(snapshot: unknown): string {
   const turn = runningTurnOf(snapshot)
-  if (turn === null) return ''
+  if (turn === null) return EMPTY_KEY
   return keyOf(snapshot, turn)
 }
-
-/** 供组件与测试复用的空串常量。 */
-export const EMPTY_KEY = ''
 
 /**
  * 从座位下发的 `turn` 里取回合号。
  *
- * 0.2.2-rc.5 给的是 `TurnLocation` 对象（取 `.turn`）；旧版本若直接给数字也认。
+ * 0.3.0 给的是 `TurnLocation` 对象（取 `.turn`）；旧版本若直接给数字也认。
  * @param value - `TurnLocation` 或数字。
  * @returns 回合号；取不到返回 null。
  */

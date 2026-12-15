@@ -3,8 +3,17 @@
  *
  * 为什么必须有这个脚本：`scripts/build.mjs` 只转译不做类型检查，
  * `scripts/typecheck.mjs` 只抓「名字写错」；而**口径**（什么算技能、名字从哪取、
- * 手势怎么认、同名怎么合并、缓存有没有命中）是老板真机上判断对错的唯一依据，
+ * 手势怎么认、同名怎么合并、账本会不会丢）是老板真机上判断对错的唯一依据，
  * 必须有无需真机的断言兜住。
+ *
+ * 0.3.0 起口径变了两处，脚本跟着改：
+ * 1. 手势（用户手打 `/技能名`）**只认** user / steering 节点上的 `data.skillNames`
+ *    —— 那是宿主 `SkillNameProjector` 挂上去的「真的注入过」名单。文本里有 `/dsh-doc`
+ *    但节点没名单，一律不显示。原来扫文本的 `skillsInText` 已随新版下线，本脚本
+ *    不再导入、不再断言它。
+ * 2. 结果改成**账本**记在内存里，锚点是 `snapshot.nodes` 这个对象：同一个 nodes
+ *    对象算同一个会话，只增不减；不同 nodes 对象互不相干。所以下面凡是「同一会话
+ *    的两份快照」，都必须**复用同一个 nodes 对象**，只换它内部返回的节点。
  *
  * 做法：用 TypeScript 编译器把 `src/client/projection.ts` 转成 CommonJS 跑起来，
  * 只调导出的纯函数 —— 组件一个都不渲染。
@@ -16,10 +25,28 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
+/**
+ * 把可能是文件路径的候选转成 ESM 能 import 的 URL。
+ *
+ * Windows 上裸盘符路径（`D:\…\typescript.js`）直接丢给 `import()` 会报
+ * 「Received protocol 'd:'」，所以这里先归一成 `file://` URL。
+ * @param {unknown} value - 候选来源（URL / 裸路径 / 包名）。
+ * @returns {unknown} 可交给 import 的来源；非路径原样返回。
+ */
+function asImportSpecifier(value) {
+  if (typeof value !== 'string' || value === '') return value
+  if (value.startsWith('file:') || value.startsWith('node:')) return value
+  // 只转「看起来是路径」的：盘符开头、/ 或 . 开头、含反斜杠；包名不动。
+  if (/^[A-Za-z]:[\\/]/u.test(value) || value.startsWith('/') || value.startsWith('.') || value.includes('\\')) {
+    return pathToFileURL(path.resolve(value)).href
+  }
+  return value
+}
+
 /** TypeScript 不在本包 node_modules 里（见 build.mjs 同款回退）。 */
 async function loadTypeScript() {
   const candidates = [
-    process.env.DSH_TS_PATH,
+    asImportSpecifier(process.env.DSH_TS_PATH),
     pathToFileURL(path.join(ROOT, 'node_modules', 'typescript', 'lib', 'typescript.js')).href,
     'typescript',
   ].filter(specifier => typeof specifier === 'string' && specifier !== '')
@@ -108,18 +135,83 @@ function loadModule(file) {
   return module.exports
 }
 
+const projection = loadModule(path.join(ROOT, 'src', 'client', 'projection.ts'))
 const {
-  isSkillTool, skillNameFromArgs, skillsInText, collectTurnSkills,
-  viewOf, keyOf, parseKey, runningTurnOf, liveKeyOf, turnNumberOf,
-  turnCountsOf, sessionViewOf, sessionKeyOf, parseSessionKey,
-} = loadModule(path.join(ROOT, 'src', 'client', 'projection.ts'))
+  SKILL_TOOL, isSkillTool, skillNameFromArgs,
+  viewOf, collectTurnSkills, turnCountsOf, keyOf, parseKey,
+  runningTurnOf, sessionViewOf, sessionKeyOf, parseSessionKey,
+  liveKeyOf, turnNumberOf,
+} = projection
 
-/* ------------------------------ 代表快照 ------------------------------ */
+/* ------------------------------ 快照工厂 ------------------------------ */
 
-/** 造一个「已完成的第 3 轮」：有手势、有普通工具、有技能、有只知道名字的调用。 */
+/**
+ * 造一个「已落地」的工具调用节点：名字在 `root.call.argsRaw` 里。
+ * @param {string} name - 技能名。
+ * @param {Record<string, unknown>} [extra] - 额外的 root 字段（如 callId）。
+ */
+function skillCallNode(name, extra = {}) {
+  return {
+    kind: 'tool-call',
+    data: {
+      root: {
+        kind: 'tool-result',
+        name: 'skill',
+        ...extra,
+        call: { name: 'skill', argsRaw: JSON.stringify({ name }) },
+      },
+    },
+  }
+}
+
+/**
+ * 造一个「一轮只有一个技能调用节点」的最小会话。
+ *
+ * 场景：验证「已落地 / 执行中」两种工具调用形态；每调一次都新建 nodes 对象，
+ * 也就是每次都开一个新会话。
+ * @param {Record<string, unknown>} root - `data.root` 的内容。
+ */
+function singleToolSnapshot(root) {
+  return {
+    locations: { getTurn: () => ['t1'] },
+    nodes: { get: (key) => (key === 't1' ? { kind: 'tool-call', data: { root } } : undefined) },
+    legacy: null,
+    timeline: { turnOrder: [1] },
+  }
+}
+
+/**
+ * 造一个「一轮只加载了一个技能、其余啥也没有」的最小会话。
+ *
+ * 场景：验证会话隔离与增量幂等 —— 每调一次都新建 nodes 对象，等于开一个新会话，
+ * 所以多次调用之间不会串账。
+ * @param {string} name - 技能名。
+ */
+function oneSkillSnapshot(name) {
+  const nodes = new Map([['t1', skillCallNode(name)]])
+  return {
+    locations: { getTurn: () => ['t1'] },
+    nodes: { get: (key) => nodes.get(key) },
+    legacy: null,
+    timeline: { turnOrder: [1] },
+  }
+}
+
+/**
+ * 造一个「已完成的第 3 轮」：用户手势 /jianhao-travel-planner、模型加载 ppt-master 与
+ * dsh-doc，中间夹一个普通 pwsh 调用，末尾还有一个只到 preparing、参数未到的技能调用。
+ *
+ * 场景：一轮里三种来源混在一起时的排序与过滤口径。
+ */
 function settledSnapshot() {
   const nodes = new Map([
-    ['u3', { kind: 'user', data: { content: [{ type: 'text', text: '先 /jianhao-travel-planner 再动手' }] } }],
+    ['u3', {
+      kind: 'user',
+      data: {
+        skillNames: ['jianhao-travel-planner'],
+        content: [{ type: 'text', text: '先 /jianhao-travel-planner 再动手' }],
+      },
+    }],
     ['a3', {
       kind: 'assistant-step',
       data: {
@@ -130,7 +222,7 @@ function settledSnapshot() {
       },
     }],
     ['t3a', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'pwsh', call: { name: 'pwsh', argsRaw: '{"command":"ls"}' } } } }],
-    ['t3b', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
+    ['t3b', skillCallNode('dsh-doc')],
     ['t3c', { kind: 'tool-call', data: { root: { phase: 'preparing', name: 'skill' } } }],
   ])
   return {
@@ -141,215 +233,172 @@ function settledSnapshot() {
   }
 }
 
-/* ------------------------------ 基础判定 ------------------------------ */
-
-check('isSkillTool 认精确 skill', isSkillTool('skill'), true)
-check('isSkillTool 认命名空间前缀', isSkillTool('mcp__x__skill'), true)
-check('isSkillTool 不认复数 skills', isSkillTool('skills'), false)
-check('isSkillTool 不认 pwsh', isSkillTool('pwsh'), false)
-check('isSkillTool 空值安全', isSkillTool(undefined), false)
-check('isSkillTool 非字符串安全', isSkillTool(42), false)
-
-check('参数解析：标准 JSON', skillNameFromArgs('{"name":"humanizer-zh"}'), 'humanizer-zh')
-check('参数解析：已是对象', skillNameFromArgs({ name: 'dsh-doc' }), 'dsh-doc')
-check('参数解析：流式未闭合走正则', skillNameFromArgs('{"name":"ppt-master"'), 'ppt-master')
-check('参数解析：名字被截断取不到', skillNameFromArgs('{"name":"ab'), '')
-check('参数解析：空参数', skillNameFromArgs(''), '')
-check('参数解析：null 安全', skillNameFromArgs(null), '')
-
-check('手势：一句话里两个', skillsInText('先 /dsh-doc 再 /ppt-master'), ['dsh-doc', 'ppt-master'])
-check('手势：全角空格也认', skillsInText('用\u3000/ppt-master\u3000做'), ['ppt-master'])
-check('手势：分数不算', skillsInText('占了 1/2 的量'), [])
-check('手势：斜杠路径不算', skillsInText('看 /usr/local/bin 目录'), [])
-check('手势：纯数字不算', skillsInText('排名 /2'), [])
-check('手势：行首也算', skillsInText('/jianhao-travel-planner 出发'), ['jianhao-travel-planner'])
-check('手势：重复只留一条', skillsInText('/dsh-doc 和 /dsh-doc'), ['dsh-doc'])
-check('手势：没有斜杠直接短路', skillsInText('普通一句话'), [])
-
-/* ------------------------------ 主投影 ------------------------------ */
-
-const settled = settledSnapshot()
-check('本轮技能：手势在前、普通工具被剔除、preparing 没名字不算', keyOf(settled, 3), '/jianhao-travel-planner|ppt-master|dsh-doc')
-check('本轮技能：空回合得到空串', keyOf(settled, 7), '')
-check('本轮技能：null 快照安全', keyOf(null, 3), '')
-check('本轮技能：非法回合号安全', keyOf(settled, Number.NaN), '')
-
-const dedupSnapshot = {
-  locations: { getTurn: () => ['u1', 't1'] },
-  nodes: {
-    get: (key) => (key === 'u1'
-      ? { kind: 'user', data: { content: [{ type: 'text', text: '/dsh-doc 帮我查' }] } }
-      : { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
-  },
-  legacy: null,
-  timeline: { turnOrder: [1] },
+/**
+ * 造一个「用户打了一句 /dsh-doc，但节点上有没有 skillNames 由参数决定」的会话。
+ *
+ * 场景：本次改造的核心口径 —— 同一句文本，宿主给了名单才算技能，没给就不算。
+ * @param {unknown} skillNames - 节点 `data.skillNames`；undefined 表示宿主没挂名单。
+ */
+function gestureSnapshot(skillNames) {
+  const nodes = new Map([
+    ['u1', {
+      kind: 'user',
+      data: {
+        skillNames,
+        content: [{ type: 'text', text: '/dsh-doc 帮我查' }],
+      },
+    }],
+  ])
+  return {
+    locations: { getTurn: () => ['u1'] },
+    nodes: { get: (key) => nodes.get(key) },
+    legacy: null,
+    timeline: { turnOrder: [1] },
+  }
 }
-check('同名去重：手势与工具调用只留一条，且保留手势记号', keyOf(dedupSnapshot, 1), '/dsh-doc')
 
-const toolOnly = {
-  locations: { getTurn: () => ['t1'] },
-  nodes: { get: () => ({ kind: 'tool-call', data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"ppt-master"}' } } }) },
-  legacy: null,
-  timeline: { turnOrder: [1] },
+/**
+ * 造一个「参数分两步到」的会话：先只有 preparing（没有 argsRaw），之后同一会话的
+ * 下一份快照里**节点换了对象**、参数到了。
+ *
+ * 场景：守住「参数到达立即刷新」—— 两次拿的是同一个 nodes 对象（同一会话），
+ * 所以刷新靠的是节点引用变化，而不是换会话重算。
+ */
+function paramArrival() {
+  const state = {
+    node: { kind: 'tool-call', data: { root: { phase: 'preparing', name: 'skill' } } },
+  }
+  const nodes = { get: (key) => (key === 't7' ? state.node : undefined) }
+  const snapshot = {
+    locations: { getTurn: (turn) => (turn === 7 ? ['t7'] : []) },
+    nodes,
+    legacy: { turnTimings: new Map([[7, { startTime: 1 }]]) },
+    timeline: { turnOrder: [7] },
+  }
+  return { snapshot, state }
 }
-check('执行中的调用（phase=start）能取到名字', keyOf(toolOnly, 1), 'ppt-master')
 
-const windowedOut = {
-  locations: { getTurn: () => ['w9'] },
-  nodes: { get: () => ({ kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: null } } }) },
-  legacy: null,
-  timeline: { turnOrder: [9] },
+/**
+ * 造一个「同一次调用被两份数据各说一遍」的会话：assistant-step 的 blocks 里有，
+ * 落地的 tool-call 节点里也有，两边 callId 相同。
+ *
+ * 场景：去重 —— 一次调用只能算一次，否则胶囊后面会显示 ×2。
+ */
+function doubledCallSnapshot() {
+  return {
+    locations: { getTurn: () => ['a21', 't21'] },
+    nodes: {
+      get: (key) => (key === 'a21'
+        ? { kind: 'assistant-step', data: { blocks: [{ kind: 'tool-call', callId: 'c21', name: 'skill', argsRaw: '{"name":"dsh-doc"}' }] } }
+        : skillCallNode('dsh-doc', { callId: 'c21' })),
+    },
+    legacy: null,
+    timeline: { turnOrder: [21] },
+  }
 }
-check('没见过的回合里调用头缺失 → 不显示假名字', keyOf(windowedOut, 9), '')
 
-/* ------------------------------ 记忆（压缩后统计不变少） ------------------------------ */
-
-const rememberedFirst = {
-  locations: { getTurn: () => ['u5', 't5'] },
-  nodes: {
-    get: (key) => (key === 'u5'
-      ? { kind: 'user', data: { content: [{ type: 'text', text: 'hi' }] } }
-      : { kind: 'tool-call', anchorSeq: 5, data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
-  },
-  legacy: null,
-  timeline: { turnOrder: [5] },
+/**
+ * 造一个「用户手势点名叫 dsh-doc，模型自己也调了一次 dsh-doc」的会话。
+ *
+ * 场景：同名合并 —— 只算一次，且保留「你指定的」手势语义。
+ */
+function gesturePlusCallSnapshot() {
+  return {
+    locations: { getTurn: () => ['u22', 't22'] },
+    nodes: {
+      get: (key) => (key === 'u22'
+        ? { kind: 'user', data: { skillNames: ['dsh-doc'], content: [{ type: 'text', text: '/dsh-doc 帮我' }] } }
+        : skillCallNode('dsh-doc', { callId: 'c22' })),
+    },
+    legacy: null,
+    timeline: { turnOrder: [22] },
+  }
 }
-check('记忆：这一轮先算出技能', keyOf(rememberedFirst, 5), 'dsh-doc')
 
-const rememberedLater = {
-  locations: { getTurn: () => ['u5', 't5'] },
-  nodes: {
-    get: (key) => (key === 'u5'
-      ? { kind: 'user', data: { content: [{ type: 'text', text: 'hi' }] } }
-      : { kind: 'tool-call', anchorSeq: 5, data: { root: { kind: 'tool-result', name: 'skill', call: null } } }),
-  },
-  legacy: null,
-  timeline: { turnOrder: [5] },
+/**
+ * 造一个「先能看见、后来被窗口裁掉」的会话。
+ *
+ * 场景：上下文压缩让节点滑出窗口（getTurn 返回空、nodes.get 返回 undefined）时，
+ * 已经算出来的技能不许消失 —— 两次快照共用同一个 nodes 对象，只翻 `visible`。
+ */
+function clippingSnapshot() {
+  const state = { visible: true }
+  const nodes = {
+    get: (key) => (state.visible && key === 't5' ? skillCallNode('dsh-doc') : undefined),
+  }
+  const snapshot = {
+    locations: { getTurn: (turn) => (state.visible && turn === 5 ? ['t5'] : []) },
+    nodes,
+    legacy: null,
+    timeline: { turnOrder: [5] },
+  }
+  return { snapshot, state }
 }
-check('记忆：调用头被裁后仍显示历史（统计不变少）', keyOf(rememberedLater, 5), 'dsh-doc')
 
-/* ------------------------------ 去重：同一调用两份数据（×2 修复） ------------------------------ */
-
-const doubledCall = {
-  locations: { getTurn: () => ['a21', 't21'] },
-  nodes: {
-    get: (key) => (key === 'a21'
-      ? { kind: 'assistant-step', data: { blocks: [{ kind: 'tool-call', callId: 'c21', name: 'skill', argsRaw: '{"name":"dsh-doc"}' }] } }
-      : { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', callId: 'c21', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
-  },
-  legacy: null,
-  timeline: { turnOrder: [21] },
+/**
+ * 造一个「第 9 轮正在跑」的会话：用户手势 /ppt-master，模型同时在加载 dsh-doc，
+ * 计时表里有这一轮、但还没有结束时刻。
+ *
+ * 场景：输入框右侧的实时提示。
+ */
+function runningSnapshot() {
+  return {
+    locations: { getTurn: () => ['u9', 't9'] },
+    nodes: {
+      get: (key) => (key === 'u9'
+        ? { kind: 'user', data: { skillNames: ['ppt-master'], content: [{ type: 'text', text: '/ppt-master 开始' }] } }
+        : { kind: 'tool-call', data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } }),
+    },
+    legacy: {
+      partial: null,
+      runningCalls: [{ name: 'skill', argsRaw: '{"name":"dsh-doc"}' }],
+      turnTimings: new Map([[9, { startTime: 5 }]]),
+    },
+    timeline: { turnOrder: [8, 9] },
+  }
 }
-check('同一调用两处出现：只留一条', keyOf(doubledCall, 21), 'dsh-doc')
-check('同一调用两处出现：次数是 1 不是 2', sessionViewOf(doubledCall, 's-dup').totalCalls, 1)
 
-const gesturePlusCall = {
-  locations: { getTurn: () => ['u22', 't22'] },
-  nodes: {
-    get: (key) => (key === 'u22'
-      ? { kind: 'user', data: { content: [{ type: 'text', text: '/dsh-doc 帮我' }] } }
-      : { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', callId: 'c22', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
-  },
-  legacy: null,
-  timeline: { turnOrder: [22] },
+/**
+ * 造一个「这一轮还没落成节点、只有流式半成品」的会话。
+ *
+ * 场景：assistant 正在流式写 skill 调用，节点树还没建好；`partial.turn` 决定这次
+ * 半成品算不算本轮。
+ * @param {number} partialTurn - partial 自称属于哪一轮。
+ */
+function partialOnlySnapshot(partialTurn) {
+  return {
+    locations: { getTurn: () => [] },
+    nodes: { get: () => undefined },
+    legacy: {
+      partial: {
+        turn: partialTurn,
+        blocks: [{ kind: 'tool-call', callId: 'p1', name: 'skill', argsRaw: '{"name":"ppt-master"}' }],
+      },
+      runningCalls: [],
+      turnTimings: new Map([[2, { startTime: 1 }]]),
+    },
+    timeline: { turnOrder: [2] },
+  }
 }
-check('手打 + 模型调用同名：只算一次', sessionViewOf(gesturePlusCall, 's-gesture').totalCalls, 1)
-check('手打 + 模型调用同名：保留「你指定的」标记', sessionViewOf(gesturePlusCall, 's-gesture').skills[0].gesture, true)
 
-/* ------------------------------ 指纹：参数到达立即刷新（A） ------------------------------ */
-
-const paramPending = {
-  timeline: { turnOrder: [7], turns: new Map() },
-  locations: { getTurn: () => ['u7', 't7'] },
-  nodes: {
-    get: (key) => (key === 'u7'
-      ? { kind: 'user', anchorSeq: 1, data: { content: [{ type: 'text', text: '帮我查' }] } }
-      : { kind: 'tool-call', anchorSeq: 7, data: { root: { phase: 'preparing', name: 'skill' } } }),
-  },
-  legacy: { turnTimings: new Map([[7, { startTime: 1 }]]) },
-}
-const paramArrived = {
-  ...paramPending,
-  nodes: {
-    get: (key) => (key === 'u7'
-      ? { kind: 'user', anchorSeq: 1, data: { content: [{ type: 'text', text: '帮我查' }] } }
-      : { kind: 'tool-call', anchorSeq: 7, data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"humanizer-zh"}' } } }),
-  },
-}
-check('参数未到：会话统计为空', sessionKeyOf(paramPending, 's-param'), '')
-check('参数到达：节点数没变，会话统计立即刷新', sessionKeyOf(paramArrived, 's-param'), 'humanizer-zh*1')
-
-/* ------------------------------ 手势：中文紧邻（D） ------------------------------ */
-
-check('手势：后面紧跟中文也认', skillsInText('/ppt-master做PPT'), ['ppt-master'])
-check('手势：斜杠路径仍不误认', skillsInText('/usr/local/bin'), [])
-check('手势：中文标点收尾也认', skillsInText('/ppt-master，然后'), ['ppt-master'])
-
-const partialSnapshot = {
-  locations: { getTurn: () => [] },
-  nodes: { get: () => undefined },
-  legacy: {
-    partial: { turn: 2, blocks: [{ kind: 'tool-call', callId: 'x', name: 'skill', argsRaw: '{"name":"ppt-master"}' }] },
-    runningCalls: [],
-    turnTimings: new Map([[2, { startTime: 1 }]]),
-  },
-  timeline: { turnOrder: [2] },
-}
-check('流式 partial 兜底：还没落成节点也能看到', keyOf(partialSnapshot, 2), 'ppt-master')
-
-/* ------------------------------ 缓存 ------------------------------ */
-
-check('缓存：同一快照同一回合返回同一实例', viewOf(settled, 3) === viewOf(settled, 3), true)
-check('缓存：不同快照互不串', viewOf(settled, 3) === viewOf(dedupSnapshot, 3), false)
-check('缓存：同一快照不同回合分开存', keyOf(settled, 3) !== keyOf(settled, 7), true)
-
-/* ------------------------------ 渲染项拆分 ------------------------------ */
-
-check('拆串：空串得到空列表', parseKey(''), [])
-check('拆串：手势与工具分开标记', parseKey('/a|b'), [
-  { name: 'a', gesture: true },
-  { name: 'b', gesture: false },
-])
-check('拆串：非字符串安全', parseKey(null), [])
-
-/* ------------------------------ 实时提示 ------------------------------ */
-
-const running = {
-  locations: { getTurn: () => ['u9', 't9'] },
-  nodes: {
-    get: (key) => (key === 'u9'
-      ? { kind: 'user', data: { content: [{ type: 'text', text: '/ppt-master 开始' }] } }
-      : { kind: 'tool-call', data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } }),
-  },
-  legacy: { partial: null, runningCalls: [{ name: 'skill', argsRaw: '{"name":"dsh-doc"}' }], turnTimings: new Map([[9, { startTime: 5 }]]) },
-  timeline: { turnOrder: [8, 9] },
-}
-check('实时：最新一轮未结束 → 有内容', liveKeyOf(running), '/ppt-master|dsh-doc')
-check('实时：回合号取自最后一轮', runningTurnOf(running), 9)
-
-const finished = { ...running, legacy: { ...running.legacy, turnTimings: new Map([[9, { startTime: 5, endTime: 9 }]]) } }
-check('实时：回合已结束 → 空串（让位给回答末尾）', liveKeyOf(finished), '')
-check('实时：没有回合顺序 → 空串', liveKeyOf({ timeline: { turnOrder: [] } }), '')
-check('实时：null 快照安全', liveKeyOf(null), '')
-
-const noTimings = { ...running, legacy: { partial: null, runningCalls: [{ name: 'skill', argsRaw: '{"name":"dsh-doc"}' }] } }
-check('实时：计时表缺失时按运行中调用兜底', runningTurnOf(noTimings), 9)
-
-/* ------------------------------ 座位参数 ------------------------------ */
-
-check('座位参数：TurnLocation 取 .turn', turnNumberOf?.({ turn: 4 }), 4)
-check('座位参数：数字直给也认', turnNumberOf?.(6), 6)
-check('座位参数：垃圾值返回 null', turnNumberOf?.({ turn: 'x' }), null)
-
-/* ------------------------------ 会话累计 ------------------------------ */
-
-/** 造一个两回合的会话：第 1 轮 dsh-doc；第 2 轮 手势 + dsh-doc + ppt-master。 */
+/**
+ * 造一个两回合的会话：第 1 轮模型加载 dsh-doc；第 2 轮用户手势 /answer-me-with-html，
+ * 外加模型又调了一次 dsh-doc 和一次 ppt-master。
+ *
+ * 场景：会话头部那排胶囊的累计、排序与编码。
+ */
 function sessionSnapshot() {
   const nodes = new Map([
-    ['t1', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
-    ['u2', { kind: 'user', data: { content: [{ type: 'text', text: '/answer-me-with-html 顺便' }] } }],
-    ['t2', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }],
-    ['t3', { kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"ppt-master"}' } } } }],
+    ['t1', skillCallNode('dsh-doc')],
+    ['u2', {
+      kind: 'user',
+      data: {
+        skillNames: ['answer-me-with-html'],
+        content: [{ type: 'text', text: '/answer-me-with-html 顺便' }],
+      },
+    }],
+    ['t2', skillCallNode('dsh-doc')],
+    ['t3', skillCallNode('ppt-master')],
   ])
   const turnKeys = { 1: ['t1'], 2: ['u2', 't2', 't3'] }
   return {
@@ -360,53 +409,236 @@ function sessionSnapshot() {
   }
 }
 
-const session = sessionSnapshot()
-const view = sessionViewOf(session, 's1')
-check('会话累计：不同技能数', view.skills.length, 3)
-check('会话累计：总调用次数', view.totalCalls, 4)
-check('会话累计：最近使用的排最前', view.skills.map(s => s.name), ['ppt-master', 'dsh-doc', 'answer-me-with-html'])
-check('会话累计：同名跨回合累加为 ×2', view.skills.map(s => s.count), [1, 2, 1])
-check('会话累计：手势来源被记住', view.skills.map(s => s.gesture), [false, false, true])
-check('会话累计：选择器编码串', sessionKeyOf(session, 's1'), 'ppt-master*1|dsh-doc*2|/answer-me-with-html*1')
+/* ------------------------------ 导出面 ------------------------------ */
 
-const parsed = parseSessionKey('ppt-master*1|dsh-doc*2|/answer-me-with-html*1')
-check('拆串：技能项', parsed.skills, [
-  { name: 'ppt-master', gesture: false, count: 1 },
+const CONTRACT_EXPORTS = [
+  'SKILL_TOOL', 'isSkillTool', 'skillNameFromArgs', 'viewOf', 'collectTurnSkills', 'turnCountsOf',
+  'keyOf', 'parseKey', 'runningTurnOf', 'sessionViewOf', 'sessionKeyOf', 'parseSessionKey',
+  'liveKeyOf', 'turnNumberOf', 'EMPTY_KEY',
+]
+check('导出面：15 个契约成员齐全、SKILL_TOOL 已定名、skillsInText 已下线', [
+  CONTRACT_EXPORTS.filter(name => projection[name] === undefined),
+  SKILL_TOOL,
+  typeof projection.skillsInText,
+], [[], 'skill', 'undefined'])
+
+/* ------------------------------ 工具名判定 ------------------------------ */
+
+check('isSkillTool 认精确 skill', isSkillTool('skill'), true)
+check('isSkillTool 认命名空间前缀', isSkillTool('mcp__x__skill'), true)
+check('isSkillTool 不认复数 skills', isSkillTool('skills'), false)
+check('isSkillTool 空值与非字符串安全', [isSkillTool(undefined), isSkillTool(''), isSkillTool(42)], [false, false, false])
+
+/* ------------------------------ 参数解析 ------------------------------ */
+
+check('参数解析：标准 JSON', skillNameFromArgs('{"name":"humanizer-zh"}'), 'humanizer-zh')
+check('参数解析：已是对象', skillNameFromArgs({ name: 'dsh-doc' }), 'dsh-doc')
+check('参数解析：流式未闭合走正则兜', skillNameFromArgs('{"name":"ppt-master"'), 'ppt-master')
+check('参数解析：名字被截断或空值取不到', [
+  skillNameFromArgs('{"name":"ab'),
+  skillNameFromArgs(''),
+  skillNameFromArgs(null),
+], ['', '', ''])
+
+/* ------------------------------ 本轮投影基础 ------------------------------ */
+
+const settled = settledSnapshot()
+check('本轮技能：手势在前、普通工具被剔除、preparing 没名字不算', keyOf(settled, 3), '/jianhao-travel-planner|ppt-master|dsh-doc')
+check('本轮技能：没有这一轮得到空串', keyOf(settled, 7), '')
+check('本轮技能：null 快照与非法回合号都安全', [keyOf(null, 3), keyOf(settled, Number.NaN)], ['', ''])
+
+/* ------------------------------ 手势只认 skillNames ------------------------------ */
+
+check('手势：节点有 skillNames 才显示，且带 / 记号', keyOf(gestureSnapshot(['dsh-doc']), 1), '/dsh-doc')
+check('手势：文本里有 /dsh-doc 但节点没名单 → 不显示', keyOf(gestureSnapshot(undefined), 1), '')
+check('手势：名单里混非字符串时安全跳过', keyOf(gestureSnapshot(['dsh-doc', 42, null, '']), 1), '/dsh-doc')
+
+const steeringGesture = {
+  locations: { getTurn: () => ['s1'] },
+  nodes: { get: () => ({ kind: 'steering', data: { skillNames: ['ppt-master'] } }) },
+  legacy: null,
+  timeline: { turnOrder: [1] },
+}
+check('手势：steering 节点上的 skillNames 同样算', keyOf(steeringGesture, 1), '/ppt-master')
+
+/* ------------------------------ 模型调用 ------------------------------ */
+
+check('模型调用：已落地读 call.argsRaw、执行中读顶层 argsRaw', [
+  keyOf(singleToolSnapshot({ kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } }), 1),
+  keyOf(singleToolSnapshot({ phase: 'start', name: 'skill', argsRaw: '{"name":"ppt-master"}' }), 1),
+], ['dsh-doc', 'ppt-master'])
+
+const param = paramArrival()
+check('模型调用：只有 preparing、参数没到 → 先不显示', keyOf(param.snapshot, 7), '')
+param.state.node = { kind: 'tool-call', data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"humanizer-zh"}' } } }
+check('模型调用：同一 nodes 对象下参数到达 → 立即显示', keyOf(param.snapshot, 7), 'humanizer-zh')
+
+/* ------------------------------ 去重与同名合并 ------------------------------ */
+
+const doubled = doubledCallSnapshot()
+check('同一调用在两处出现（块 + 节点）：只留一条且只算一次', [
+  keyOf(doubled, 21),
+  sessionViewOf(doubled, 's-dup').totalCalls,
+], ['dsh-doc', 1])
+
+const gesturePlusCall = gesturePlusCallSnapshot()
+check('手势与模型调用同名：只算一次', sessionViewOf(gesturePlusCall, 's-gesture').totalCalls, 1)
+check('手势与模型调用同名：保留「你指定的」标记', sessionViewOf(gesturePlusCall, 's-gesture').skills[0].gesture, true)
+
+// 同一轮里同名调两次（不同 callId）：计数 ×2，但回答末尾那一排仍只留一条。
+const twiceSameTurn = {
+  timeline: { turnOrder: [31] },
+  locations: { getTurn: () => ['s31a', 's31b'] },
+  nodes: {
+    get: key => (key === 's31a'
+      ? skillCallNode('dsh-doc', { callId: 'c31a' })
+      : key === 's31b' ? skillCallNode('dsh-doc', { callId: 'c31b' }) : undefined),
+  },
+  legacy: null,
+}
+check('同轮同名两次调用（不同 callId）：计数 ×2', sessionViewOf(twiceSameTurn, 's-twice').skills, [
   { name: 'dsh-doc', gesture: false, count: 2 },
-  { name: 'answer-me-with-html', gesture: true, count: 1 },
 ])
-check('拆串：总次数', parsed.totalCalls, 4)
-check('拆串：空串得到空汇总', parseSessionKey(''), { skills: [], totalCalls: 0 })
+check('同轮同名两次调用：回答末尾仍只留一条', keyOf(twiceSameTurn, 31), 'dsh-doc')
 
-check('会话累计：单回合同名两次算 ×2', [...turnCountsOf(session, 2)].map(([name, stat]) => [name, stat.count]), [
+/* ------------------------------ 窗口裁剪不丢 ------------------------------ */
+
+const clipping = clippingSnapshot()
+check('裁剪：裁剪前先算出技能', keyOf(clipping.snapshot, 5), 'dsh-doc')
+clipping.state.visible = false
+check('裁剪：节点被裁掉后（同一 nodes 对象）技能串仍是原串', keyOf(clipping.snapshot, 5), 'dsh-doc')
+check('裁剪：被裁掉后会话累计次数不少算', sessionViewOf(clipping.snapshot, 's-clip').totalCalls, 1)
+
+/* ------------------------------ 会话隔离 ------------------------------ */
+
+const sessionA = oneSkillSnapshot('dsh-doc')
+const sessionB = oneSkillSnapshot('ppt-master')
+check('会话隔离：两个会话的技能串互不污染', [keyOf(sessionA, 1), keyOf(sessionB, 1)], ['dsh-doc', 'ppt-master'])
+check('会话隔离：两个会话的累计名单互不污染', [
+  sessionViewOf(sessionA, 'sa').skills.map(stat => stat.name),
+  sessionViewOf(sessionB, 'sb').skills.map(stat => stat.name),
+], [['dsh-doc'], ['ppt-master']])
+
+/* ------------------------------ 增量幂等 ------------------------------ */
+
+const idempotent = oneSkillSnapshot('dsh-doc')
+check('幂等：同一快照连调三次，技能串不变', [
+  keyOf(idempotent, 1), keyOf(idempotent, 1), keyOf(idempotent, 1),
+], ['dsh-doc', 'dsh-doc', 'dsh-doc'])
+check('幂等：连调三次后总调用次数不涨', sessionViewOf(idempotent, 's-idem').totalCalls, 1)
+check('引用稳定：账本没变时 viewOf 返回同一实例', viewOf(idempotent, 1) === viewOf(idempotent, 1), true)
+check('兼容入口：collectTurnSkills 与 viewOf 同义', collectTurnSkills(idempotent, 1), viewOf(idempotent, 1))
+
+/* ------------------------------ 整轮快速通道 ------------------------------ */
+
+/**
+ * 造一个「一轮的键数组引用稳定、随后内容变了」的会话。
+ *
+ * 场景：整轮快速通道（键数组引用 + 节点数 + 首尾节点对象都没变就跳过整轮扫描）
+ * 不能吞掉更新。宿主内容变了会 touch 出新的键数组、节点也是新对象，这里照做。
+ */
+function stableTurnSnapshot() {
+  const state = {
+    keys: ['k1'],
+    node: { kind: 'tool-call', data: { root: { phase: 'preparing', name: 'skill' } } },
+  }
+  const snapshot = {
+    locations: { getTurn: () => state.keys },
+    nodes: { get: (key) => (key === 'k1' ? state.node : undefined) },
+    legacy: null,
+    timeline: { turnOrder: [1] },
+  }
+  return { snapshot, state }
+}
+const stable = stableTurnSnapshot()
+check('快速通道：preparing 首次扫描 → 空', keyOf(stable.snapshot, 1), '')
+stable.state.keys = [...stable.state.keys]
+stable.state.node = { kind: 'tool-call', data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } }
+check('快速通道：整轮重扫后参数到达 → 显示 dsh-doc', keyOf(stable.snapshot, 1), 'dsh-doc')
+
+/* ------------------------------ 实时提示 ------------------------------ */
+
+const running = runningSnapshot()
+check('实时：最新一轮未结束 → 有内容', liveKeyOf(running), '/ppt-master|dsh-doc')
+const finished = { ...running, legacy: { ...running.legacy, turnTimings: new Map([[9, { startTime: 5, endTime: 9 }]]) } }
+check('实时：回合已结束 → 空串（让位给回答末尾那排）', liveKeyOf(finished), '')
+const noTimings = { ...running, legacy: { partial: null, runningCalls: [{ name: 'skill', argsRaw: '{"name":"dsh-doc"}' }] } }
+check('实时：计时表缺失时按运行中调用兜底', runningTurnOf(noTimings), 9)
+check('实时：null 快照与空回合顺序都安全', [liveKeyOf(null), liveKeyOf({ timeline: { turnOrder: [] } })], ['', ''])
+
+/* ------------------------------ 流式 partial 兜底 ------------------------------ */
+
+check('流式兜底：节点还没落成也能从 partial 读到技能', keyOf(partialOnlySnapshot(2), 2), 'ppt-master')
+check('流式兜底：partial 属于别的回合时不算', keyOf(partialOnlySnapshot(3), 2), '')
+
+/* ------------------------------ 会话累计 ------------------------------ */
+
+const session = sessionSnapshot()
+const sessionAgg = sessionViewOf(session, 's1')
+check('会话累计：总调用次数跨轮相加', sessionAgg.totalCalls, 4)
+check('会话累计：最近用过的排最前', sessionAgg.skills.map(stat => stat.name), ['ppt-master', 'dsh-doc', 'answer-me-with-html'])
+check('会话累计：同一技能跨轮累加成 ×2', sessionAgg.skills.map(stat => stat.count), [1, 2, 1])
+check('会话累计：手势来源被记住', sessionAgg.skills.map(stat => stat.gesture), [false, false, true])
+check('会话累计：选择器编码串格式不变', sessionKeyOf(session, 's1'), 'ppt-master*1|dsh-doc*2|/answer-me-with-html*1')
+check('单轮账本：第 2 轮三个名字各一次', [...turnCountsOf(session, 2)].map(([name, stat]) => [name, stat.count]), [
   ['answer-me-with-html', 1],
   ['dsh-doc', 1],
   ['ppt-master', 1],
 ])
 
-const twiceSameTurn = {
-  timeline: { turnOrder: [1] },
-  locations: { getTurn: () => ['a', 'b'] },
-  nodes: {
-    get: (key) => ({ kind: 'tool-call', data: { root: { kind: 'tool-result', name: 'skill', call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' } } } }),
-  },
-  legacy: null,
-}
-const twice = sessionViewOf(twiceSameTurn, 's2')
-check('会话累计：一轮内调两次 → ×2', twice.skills, [{ name: 'dsh-doc', gesture: false, count: 2 }])
-check('会话累计：一轮内同名只出一行', twice.skills.length, 1)
+/* ------------------------------ 账本上限（TURN_LIMIT=5000） ------------------------------ */
 
-check('会话累计：空会话为空串', sessionKeyOf({ timeline: { turnOrder: [] } }, 's3'), '')
-check('会话累计：null 快照安全', sessionKeyOf(null, 's3'), '')
+// 5002 轮 > TURN_LIMIT：每建一条新回合记录都会淘汰最老的。这里连读两次，断言
+// 口径稳定、不重复计数 —— 把「淘汰 + 首轮凭仍在的节点重新折回」这条路径走一遍。
+const overLimit = (() => {
+  const limitNodes = new Map()
+  const limitKeys = new Map()
+  for (let turn = 1; turn <= 5002; turn += 1) {
+    const key = `k${turn}`
+    limitKeys.set(turn, [key])
+    limitNodes.set(key, skillCallNode(`s-${turn}`))
+  }
+  return {
+    timeline: { turnOrder: Array.from({ length: 5002 }, (_, index) => index + 1) },
+    locations: { getTurn: turn => limitKeys.get(turn) ?? [] },
+    nodes: { get: key => limitNodes.get(key) },
+    legacy: null,
+  }
+})()
+const overFirst = sessionViewOf(overLimit, 's-limit')
+const overSecond = sessionViewOf(overLimit, 's-limit')
+check('账本上限：超过 TURN_LIMIT 后连读两次，总数、种数与最新项都不变', [
+  overFirst.totalCalls, overFirst.skills.length, overFirst.skills[0].name,
+  overSecond.totalCalls, overSecond.skills.length, overSecond.skills[0].name,
+], [5002, 5002, 's-5002', 5002, 5002, 's-5002'])
 
-/* ------------------------------ 节流（C） ------------------------------ */
+/* ------------------------------ 边界与拆串 ------------------------------ */
 
-const throttleFirst = sessionViewOf(paramArrived, 's-throttle')
-const throttleSecond = sessionViewOf(paramArrived, 's-throttle')
-check('节流：窗口内复用同一结果实例（不重渲染）', throttleFirst === throttleSecond, true)
-check('节流：窗口内结果内容正确', throttleFirst.totalCalls, 1)
+check('边界：空会话与 null 快照都得到空串', [
+  sessionKeyOf({ timeline: { turnOrder: [] } }, 's-empty'),
+  sessionKeyOf(null, 's-null'),
+], ['', ''])
+check('拆串：会话串拆回技能项', parseSessionKey('ppt-master*1|dsh-doc*2|/answer-me-with-html*1'), {
+  skills: [
+    { name: 'ppt-master', gesture: false, count: 1 },
+    { name: 'dsh-doc', gesture: false, count: 2 },
+    { name: 'answer-me-with-html', gesture: true, count: 1 },
+  ],
+  totalCalls: 4,
+})
+check('拆串：本轮串拆回渲染项（手势带标记）', parseKey('/a|b'), [
+  { name: 'a', gesture: true },
+  { name: 'b', gesture: false },
+])
+check('拆串：空串与非字符串都得到空列表', [parseKey(''), parseKey(null)], [[], []])
 
-/* ------------------------------ 产物契约 ------------------------------ */
+/* ------------------------------ 座位参数 ------------------------------ */
+
+check('座位参数：TurnLocation 取 .turn', turnNumberOf({ turn: 4 }), 4)
+check('座位参数：数字直给也认', turnNumberOf(6), 6)
+check('座位参数：垃圾值返回 null', [turnNumberOf({ turn: 'x' }), turnNumberOf(undefined)], [null, null])
+
+/* ------------------------------ 产物契约（构建后才有意义） ------------------------------ */
 
 const clientBundle = readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
 check('客户端产物走 loader 协议', clientBundle.includes('__ModuleLoader__.load'), true)
