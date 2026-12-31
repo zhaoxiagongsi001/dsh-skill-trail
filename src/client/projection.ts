@@ -13,7 +13,11 @@
  *    宿主自己的手势语法是「`/name` 后面必须是空白或行尾」，插件若按更宽的正则猜，
  *    就会把「打了 `/x中文`、宿主根本没加载」的情况显示成已加载。
  * 2. **模型加载的技能看 `skill` 工具调用**：工具名匹配 `isSkillTool`，名字从参数
- *    `{"name":"…"}` 取；流式未闭合时用正则兜一次。
+ *    `{"name":"…"}` 取；流式未闭合时用正则兜一次。DSH 0.4.1 的智能体模式（`ptc`
+ *    preset）下根调用是 `run_code`，技能调用作为 PTC 子调用挂在 `root.subCalls` 里，
+ *    这里递归整棵工具树收集（`skillCallsInTool`），不只看根工具名。
+ * 3. **轮次是否在跑**（实时提示）：0.4.1 起看 `snapshot.timeline.turns` 的
+ *    `TurnLocation.status === 'open'`；旧快照没有 `turns` 时退回 `snapshot.legacy`。
  *
  * ## 为什么不再是「每次重算」
  *
@@ -226,25 +230,62 @@ function push(record: TurnRecord, name: string, gesture: boolean, id: string): v
 
 /* ------------------------------ 单节点投影 ------------------------------ */
 
+/** 子调用树最大深度（与宿主投影的 256 层上限同量级，防畸形数据卡死）。 */
+const MAX_TOOL_TREE_DEPTH = 256
+
 /**
- * 一个已落地/执行中的 `tool-call` 节点对应的技能名。
- * @param root - `data.root`（ToolCallBlock）。
- * @returns 技能名与 callId；不是技能调用或名字未知时都为空串。
+ * 单个工具调用块对应的技能名（只看这一块，不递归）。
+ * @param block - 一个 ToolCallBlock（preparing / start / tool-result）。
+ * @returns 技能名；不是技能调用或名字未知时返回空串。
  */
-function skillOfToolRoot(root: unknown): { name: string; callId: string } {
-  const record = asRecord(root)
-  if (record === null) return { name: '', callId: '' }
-  if (!isSkillTool(record.name)) return { name: '', callId: '' }
-  const callId = typeof record.callId === 'string' ? record.callId : ''
+function skillNameOfToolBlock(block: Record<string, unknown>): string {
+  if (!isSkillTool(block.name)) return ''
   // 已落地：参数挂在 `call` 上；调用头滑出窗口时 `call` 为 null，名字不可知。
-  const call = asRecord(record.call)
+  const call = asRecord(block.call)
   if (call !== null) {
     const name = skillNameFromArgs(call.argsRaw)
-    if (name !== '') return { name, callId }
-    if (call.argsRaw === undefined) return { name: '', callId }
+    if (name !== '') return name
+    if (call.argsRaw === undefined) return ''
   }
   // 执行中（phase: 'start'）参数在顶层。
-  return { name: skillNameFromArgs(record.argsRaw), callId }
+  return skillNameFromArgs(block.argsRaw)
+}
+
+/**
+ * 递归收集一个 `tool-call` 节点里的技能调用。
+ *
+ * 0.4.1 的智能体模式（`ptc` preset）下，模型的根工具调用是 `run_code`，
+ * 模型通过 `tools.skill(...)` 发出的技能调用挂在 `root.subCalls`（PTC 子调用）里；
+ * 传统/旧版程序化调用则直接把 `skill` 作为根调用。两种形态都要认。
+ * @param root - `data.root`（ToolCallBlock）。
+ * @returns 技能名与 callId 列表，按深度优先、出现顺序排列。
+ */
+function skillCallsInTool(root: unknown): { name: string; callId: string }[] {
+  const found: { name: string; callId: string }[] = []
+  const first = asRecord(root)
+  if (first === null) return found
+  const visited = new WeakSet<object>()
+  /** 显式栈：避免畸形深链把调用栈打爆。先压后面的子调用，弹出时才是从左到右。 */
+  const stack: { block: Record<string, unknown>; depth: number }[] = [{ block: first, depth: 1 }]
+  while (stack.length > 0) {
+    const item = stack.pop() as { block: Record<string, unknown>; depth: number }
+    const block = item.block
+    if (item.depth > MAX_TOOL_TREE_DEPTH || visited.has(block)) continue
+    visited.add(block)
+    const name = skillNameOfToolBlock(block)
+    if (name !== '') {
+      const callId = typeof block.callId === 'string' ? block.callId : ''
+      found.push({ name, callId })
+    }
+    const subCalls = block.subCalls
+    if (Array.isArray(subCalls)) {
+      for (let index = subCalls.length - 1; index >= 0; index -= 1) {
+        const child = asRecord(subCalls[index])
+        if (child !== null) stack.push({ block: child, depth: item.depth + 1 })
+      }
+    }
+  }
+  return found
 }
 
 /**
@@ -293,9 +334,9 @@ function foldNode(record: TurnRecord, key: string, node: Record<string, unknown>
   const kind = node.kind
   const data = asRecord(node.data)
   if (kind === 'tool-call') {
-    const hit = skillOfToolRoot(data?.root)
-    if (hit.name === '') return
-    push(record, hit.name, false, hit.callId !== '' ? hit.callId : `k:${key}:${hit.name}`)
+    for (const hit of skillCallsInTool(data?.root)) {
+      push(record, hit.name, false, hit.callId !== '' ? hit.callId : `k:${key}:${hit.name}`)
+    }
     return
   }
   if (kind === 'user' || kind === 'steering') {
@@ -485,6 +526,18 @@ export function runningTurnOf(snapshot: unknown): number | null {
   const turn = order[order.length - 1]
   if (typeof turn !== 'number') return null
 
+  // 0.4.1 起 ChatSnapshot 不再有 legacy：轮次开闭直接看 timeline.turns 的 TurnLocation.status。
+  // open = 起点在窗口内且没有结束事件；closed = 已有 turn/end；unknown = 起止都不可知。
+  const turns = timeline?.turns
+  if (turns !== null && turns !== undefined && typeof (turns as Map<number, unknown>).get === 'function') {
+    const location = asRecord((turns as Map<number, unknown>).get(turn))
+    if (location !== null) {
+      if (location.status === 'open') return turn
+      if (location.status === 'closed') return null
+    }
+  }
+
+  // 0.3.x 兼容：旧快照没有 timeline.turns，退回 legacy 计时表与运行中调用。
   const legacy = asRecord(root.legacy)
   const timings = legacy?.turnTimings
   if (timings !== null && timings !== undefined && typeof (timings as Map<number, unknown>).get === 'function') {

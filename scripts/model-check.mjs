@@ -473,6 +473,113 @@ check('模型调用：只有 preparing、参数没到 → 先不显示', keyOf(p
 param.state.node = { kind: 'tool-call', data: { root: { phase: 'start', name: 'skill', argsRaw: '{"name":"humanizer-zh"}' } } }
 check('模型调用：同一 nodes 对象下参数到达 → 立即显示', keyOf(param.snapshot, 7), 'humanizer-zh')
 
+/* ------------------------------ PTC 嵌套子调用（智能体模式） ------------------------------ */
+
+const ptcSettled = singleToolSnapshot({
+  kind: 'tool-result', callId: 'root1', name: 'run_code',
+  call: { name: 'run_code', argsRaw: '{"code":"tools.skill({ name: \\"dsh-doc\\" })"}' },
+  subCalls: [
+    {
+      kind: 'tool-result', callId: 'root1:ptc:1', parentCallId: 'root1', name: 'skill',
+      call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' }, subCalls: [],
+    },
+    {
+      kind: 'tool-result', callId: 'root1:ptc:2', parentCallId: 'root1', name: 'read',
+      call: { name: 'read', argsRaw: '{"path":"README.md"}' }, subCalls: [],
+    },
+  ],
+})
+check('智能体模式：run_code 子调用里的已落地 skill 认得', keyOf(ptcSettled, 1), 'dsh-doc')
+
+const ptcRunning = singleToolSnapshot({
+  phase: 'start', callId: 'root2', name: 'run_code', argsRaw: '{"code":"await tools.skill({ name: \\"ppt-master\\" })"}',
+  subCalls: [
+    {
+      phase: 'start', callId: 'root2:ptc:1', parentCallId: 'root2', name: 'skill',
+      argsRaw: '{"name":"ppt-master"}', subCalls: [],
+    },
+  ],
+})
+check('智能体模式：run_code 执行中的 skill 子调用认得', keyOf(ptcRunning, 1), 'ppt-master')
+
+const ptcDeep = singleToolSnapshot({
+  kind: 'tool-result', callId: 'root3', name: 'run_code',
+  call: { name: 'run_code', argsRaw: '{"code":"..."}' },
+  subCalls: [
+    {
+      kind: 'tool-result', callId: 'root3:ptc:1', parentCallId: 'root3', name: 'run_code',
+      call: { name: 'run_code', argsRaw: '{"code":"..."}' },
+      subCalls: [
+        {
+          kind: 'tool-result', callId: 'root3:ptc:1:ptc:1', parentCallId: 'root3:ptc:1', name: 'skill',
+          call: { name: 'skill', argsRaw: '{"name":"domain_search"}' }, subCalls: [],
+        },
+      ],
+    },
+  ],
+})
+check('智能体模式：递归多层子调用也能找到 skill', keyOf(ptcDeep, 1), 'domain_search')
+
+const ptcRepeat = singleToolSnapshot({
+  kind: 'tool-result', callId: 'root4', name: 'run_code',
+  call: { name: 'run_code', argsRaw: '{"code":"..."}' },
+  subCalls: [
+    {
+      kind: 'tool-result', callId: 'root4:ptc:1', parentCallId: 'root4', name: 'skill',
+      call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' }, subCalls: [],
+    },
+    {
+      kind: 'tool-result', callId: 'root4:ptc:2', parentCallId: 'root4', name: 'skill',
+      call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' }, subCalls: [],
+    },
+  ],
+})
+check('智能体模式：同轮同名两次子调用计数 ×2、末尾只留一条', [
+  keyOf(ptcRepeat, 1), sessionViewOf(ptcRepeat, 's-ptc').totalCalls, sessionViewOf(ptcRepeat, 's-ptc').skills[0].count,
+], ['dsh-doc', 2, 2])
+
+const ptcIncremental = (() => {
+  const state = {
+    root: {
+      kind: 'tool-result', callId: 'root5', name: 'run_code',
+      call: { name: 'run_code', argsRaw: '{"code":"..."}' },
+      subCalls: [
+        {
+          kind: 'tool-result', callId: 'root5:ptc:1', parentCallId: 'root5', name: 'skill',
+          call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' }, subCalls: [],
+        },
+      ],
+    },
+  }
+  const snapshot = {
+    locations: { getTurn: () => ['t5'] },
+    nodes: { get: (key) => (key === 't5' ? { kind: 'tool-call', data: { root: state.root } } : undefined) },
+    timeline: { turnOrder: [1] },
+  }
+  return { snapshot, state }
+})()
+check('智能体模式：首份快照算出子调用技能', [keyOf(ptcIncremental.snapshot, 1), sessionViewOf(ptcIncremental.snapshot, 's-inc').totalCalls], ['dsh-doc', 1])
+ptcIncremental.state.root = {
+  kind: 'tool-result', callId: 'root5', name: 'run_code',
+  call: { name: 'run_code', argsRaw: '{"code":"..."}' },
+  subCalls: [
+    {
+      kind: 'tool-result', callId: 'root5:ptc:1', parentCallId: 'root5', name: 'skill',
+      call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' }, subCalls: [],
+    },
+  ],
+}
+check('智能体模式：同一子调用换了节点对象重复折叠不重复计数', [
+  keyOf(ptcIncremental.snapshot, 1), sessionViewOf(ptcIncremental.snapshot, 's-inc').totalCalls,
+], ['dsh-doc', 1])
+
+const cyclicRoot = {
+  kind: 'tool-result', callId: 'root6', name: 'run_code',
+  call: { name: 'run_code', argsRaw: '{"code":"..."}' }, subCalls: [],
+}
+cyclicRoot.subCalls.push(cyclicRoot)
+check('智能体模式：畸形循环子调用不卡死也不误报', keyOf(singleToolSnapshot(cyclicRoot), 1), '')
+
 /* ------------------------------ 去重与同名合并 ------------------------------ */
 
 const doubled = doubledCallSnapshot()
@@ -565,6 +672,42 @@ check('实时：回合已结束 → 空串（让位给回答末尾那排）', li
 const noTimings = { ...running, legacy: { partial: null, runningCalls: [{ name: 'skill', argsRaw: '{"name":"dsh-doc"}' }] } }
 check('实时：计时表缺失时按运行中调用兜底', runningTurnOf(noTimings), 9)
 check('实时：null 快照与空回合顺序都安全', [liveKeyOf(null), liveKeyOf({ timeline: { turnOrder: [] } })], ['', ''])
+
+/* ------------------------------ 0.4.1 时间线状态（无 legacy） ------------------------------ */
+
+// 0.4.1 的 ChatSnapshot 不再有 legacy：轮次开闭看 timeline.turns 的 TurnLocation.status。
+// 同时这里用智能体模式的真实形状：根 run_code 下面挂运行中的 skill 子调用。
+const timelineOpen = {
+  locations: { getTurn: () => ['t_open'] },
+  nodes: {
+    get: (key) => (key === 't_open'
+      ? {
+          kind: 'tool-call',
+          data: {
+            root: {
+              phase: 'start', callId: 'root9', name: 'run_code', argsRaw: '{"code":"..."}',
+              subCalls: [
+                { phase: 'start', callId: 'root9:ptc:1', parentCallId: 'root9', name: 'skill', argsRaw: '{"name":"dsh-doc"}', subCalls: [] },
+              ],
+            },
+          },
+        }
+      : undefined),
+  },
+  timeline: { turnOrder: [8, 9], turns: new Map([[9, { turn: 9, status: 'open' }]]) },
+}
+check('0.4.1 实时：timeline.turns 状态 open（无 legacy）→ 正在跑', runningTurnOf(timelineOpen), 9)
+check('0.4.1 实时：运行中 PTC 子调用技能 → liveKeyOf 有内容', liveKeyOf(timelineOpen), 'dsh-doc')
+const timelineClosed = {
+  ...timelineOpen,
+  timeline: { turnOrder: [8, 9], turns: new Map([[9, { turn: 9, status: 'closed' }]]) },
+}
+check('0.4.1 实时：回合 closed → 空串（让位给回答末尾那排）', liveKeyOf(timelineClosed), '')
+const timelineUnknown = {
+  ...timelineOpen,
+  timeline: { turnOrder: [8, 9], turns: new Map([[9, { turn: 9, status: 'unknown' }]]) },
+}
+check('0.4.1 实时：状态 unknown 且无 legacy 兜底 → 不显示', runningTurnOf(timelineUnknown), null)
 
 /* ------------------------------ 流式 partial 兜底 ------------------------------ */
 

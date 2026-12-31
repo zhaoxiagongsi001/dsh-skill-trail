@@ -346,6 +346,62 @@ const rows = kids(kids(panel)[1])
 check('面板：最近使用的在最上', rows.map(r => kids(r)[0]?.props?.children), ['ppt-master', 'dsh-doc', '/answer-me-with-html'])
 check('面板：次数只在 >1 时出现', rows.map(r => kids(r)[1]?.props?.children ?? null), [null, '×2', null])
 
+/* --------------------- 0.4.1：智能体模式 PTC 子调用 + 新时间线 --------------------- */
+
+// 0.4.1 智能体模式下技能调用挂在 run_code 的 subCalls 里；快照没有 legacy 字段。
+const ptcNodes = new Map([
+  ['tp1', {
+    kind: 'tool-call',
+    data: {
+      root: {
+        kind: 'tool-result', callId: 'r1', name: 'run_code',
+        call: { name: 'run_code', argsRaw: '{"code":"..."}' },
+        subCalls: [
+          {
+            kind: 'tool-result', callId: 'r1:ptc:1', parentCallId: 'r1', name: 'skill',
+            call: { name: 'skill', argsRaw: '{"name":"dsh-doc"}' }, subCalls: [],
+          },
+        ],
+      },
+    },
+  }],
+])
+const ptcSnapshot = {
+  locations: { getTurn: (turn) => (turn === 11 ? ['tp1'] : []) },
+  nodes: { get: (key) => ptcNodes.get(key) },
+  timeline: { turnOrder: [11], turns: new Map([[11, { turn: 11, status: 'closed' }]]) },
+}
+const ptcTurnTree = render(registrations[0].component({ turn: { turn: 11 }, useChat: (selector) => selector(ptcSnapshot) }))
+const ptcTurnTexts = (ptcTurnTree?.props?.children ?? []).flat().slice(1).map(child => child?.props?.children)
+check('智能体模式：run_code 子调用里的 skill 渲染到回答末尾', ptcTurnTexts, ['dsh-doc'])
+
+const ptcRunNodes = new Map([
+  ['tp2', {
+    kind: 'tool-call',
+    data: {
+      root: {
+        phase: 'start', callId: 'r2', name: 'run_code', argsRaw: '{"code":"..."}',
+        subCalls: [
+          { phase: 'start', callId: 'r2:ptc:1', parentCallId: 'r2', name: 'skill', argsRaw: '{"name":"ppt-master"}', subCalls: [] },
+        ],
+      },
+    },
+  }],
+])
+const ptcRunSnapshot = {
+  locations: { getTurn: (turn) => (turn === 12 ? ['tp2'] : []) },
+  nodes: { get: (key) => ptcRunNodes.get(key) },
+  timeline: { turnOrder: [12], turns: new Map([[12, { turn: 12, status: 'open' }]]) },
+}
+const ptcLiveTree = render(registrations[1].component({ useChat: (selector) => selector(ptcRunSnapshot) }))
+check('智能体模式：运行中回合（无 legacy）实时提示渲染', ptcLiveTree?.props?.title, '正在加载技能：ppt-master')
+
+// 会话头部入口：同一份 0.4.1 快照应能统计到子调用里的技能。
+hooks.values[1] = false
+hooks.values[2] = null
+const ptcHeader = render(registrations[2].component({ useChat: (selector) => selector(ptcSnapshot), sessionId: 's-ptc' }))
+check('智能体模式：会话头部入口显示子调用技能', kids(kids(ptcHeader)[0]).map(c => c?.props?.children ?? null), ['技能', 'dsh-doc', null, '▾'])
+
 check('样式已注入 <head>', styles.length > 0, true)
 
 console.log(`\n${failures.length === 0 ? '✓ 全部通过' : '✗ 有失败'}：${passed}/${passed + failures.length}`)
